@@ -8,9 +8,10 @@ Learn English with stories, speaking and daily practice. A personal app.
 ## What you need
 - **Node.js 22 or newer** (24 LTS is best). Check with `node -v`.
 - A free **Supabase** project (database, login, file storage).
-- A free **Gemini API key** (main AI) — aistudio.google.com → **Get API key** (no card needed).
+- An **OpenAI API key** (main AI, paid per use) — platform.openai.com → **API keys**. API billing is separate
+  from a ChatGPT subscription: add credit at platform.openai.com → **Billing**.
 - A free **Groq API key** (backup AI + speech-to-text) — console.groq.com → **API Keys** (no card needed).
-- Everything is **100% free**. Voices run in the browser (Kokoro, open source).
+- Everything else is free. Voices run in the browser (Kokoro, open source).
 
 ## Run on your computer
 ```bash
@@ -22,9 +23,9 @@ npm run dev                  # open http://localhost:3000
 ### Environment variables (`.env.local`)
 | Name | What it is |
 |---|---|
-| `GEMINI_API_KEY` | Google Gemini key (free tier, server only) |
-| `GEMINI_MODEL` | `gemini-3.5-flash-lite` (≈ 500 free requests a day; reads images too) |
-| `GROQ_API_KEY` | Groq key (free tier, server only) — used when Gemini's free limit is reached |
+| `OPENAI_API_KEY` | OpenAI API key (server only, never `NEXT_PUBLIC_`) |
+| `OPENAI_MODEL` | `gpt-6-luna` (must read images + support JSON schema; `gpt-5.4-mini` also tested) |
+| `GROQ_API_KEY` | Groq key (free tier, server only) — used when OpenAI has no credit, is rate-limited or busy |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` (≈ 1,000 free requests a day) |
 | `GROQ_STT_MODEL` | `whisper-large-v3-turbo` (speech-to-text for Speak and Interview) |
 | `NEXT_PUBLIC_SUPABASE_URL` | Supabase → Project Settings → API Keys |
@@ -67,11 +68,11 @@ Every file is safe to run again. They also create the private Storage buckets `a
    The microphone works on the Vercel link (it needs https).
 9. **Updates**: every `git push` to GitHub updates the app automatically.
 
-## Costs: $0
+## Costs
 - Supabase and Vercel: free plans are enough for one person.
-- AI: Gemini free tier first, Groq free tier as backup (about 1,500 requests a day together).
-  When both are used up you see "Daily free AI limit reached, try again later".
-  See **Settings → AI usage (free)** and **Settings → AI check**.
+- AI: OpenAI first (paid per use — see platform.openai.com → Usage), Groq free tier as backup for text.
+  The app limits each user to 20 AI requests a minute and 1,500 a day.
+  See **Settings → AI usage** and **Settings → AI check**.
 - Voices: Kokoro runs in your browser (downloads once, ~90–300 MB, then cached); Talk uses the
   browser's free live speech recognition (Chrome, Edge, Safari).
-- Free Gemini may use requests to improve Google products: never type passwords or private details.
+- Practice text is sent to the AI service: never type passwords or private details.

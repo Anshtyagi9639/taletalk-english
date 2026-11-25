@@ -231,6 +231,19 @@ Problems and fixes are saved in CLAUDE.md, section 8.
   Talk (start → correction → summary), Interview (start → feedback → report), Speak tips,
   book cover photo → matches, AI voice → speech-to-text. 29 AI calls ≈ $0.005.
 
+## ✅ Main AI: Gemini → OpenAI (Nov 2026, your decision; not committed yet)
+- `lib/ai.ts`: official `openai` SDK (Chat Completions, strict JSON schema, images). OpenAI first,
+  free Groq as backup for text (no credit / rate limit / busy / broken key). Groq Whisper (speech-to-text)
+  and Kokoro voices unchanged. Gemini code removed.
+- Env: `OPENAI_API_KEY`, `OPENAI_MODEL` (default `gpt-6-luna`: tested strict JSON + reads images;
+  `gpt-5.4-mini` also passed; `gpt-4.1-mini` and `gpt-5.4-nano` failed the image test). `GEMINI_*` no longer used.
+- Clear messages for: no key, wrong key, quotes/spaces in key, wrong model, no API credit
+  (`insufficient_quota`), rate limit, server error, broken JSON.
+- Tested (Supabase was offline, so the login/usage step was stubbed): 37/37 — chat with history,
+  grammar, image, all 20 feature JSON schemas via OpenAI, Groq Whisper, 11 error cases.
+  tsc, eslint, `npm run build` pass; the key is not in any build output.
+- Still to test when Supabase is back: the full app flow (`ai-e2e` 21 checks) and Settings → AI check.
+
 ## 🔄 UI POLISH PASS (replaces REDESIGN Steps 5–7)
 Priorities agreed: 1 shared-element motion, 3 Now Playing + mini player, 4 word highlight,
 5 first-run flow, 7 calm Today (bento) — plus 2 "where am I", 6 kind streaks, 10 saved highlights.

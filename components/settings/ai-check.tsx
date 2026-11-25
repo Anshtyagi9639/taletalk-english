@@ -5,7 +5,7 @@ import { useState } from "react";
 import { runAiCheck, type CheckStep } from "@/app/(app)/settings/ai-check";
 import { Button } from "@/components/ui/button";
 
-/** "Test my AI setup": checks the free Gemini + Groq keys and every AI feature with tiny requests. */
+/** "Test my AI setup": checks the OpenAI + Groq keys and every AI feature with tiny requests. */
 export function AiCheck() {
   const [busy, setBusy] = useState(false);
   const [steps, setSteps] = useState<CheckStep[] | null>(null);
@@ -26,7 +26,7 @@ export function AiCheck() {
   return (
     <div className="space-y-3">
       <p className="text-base text-muted-foreground">
-        Tests your free Gemini and Groq keys and every AI feature (main AI, backup AI, JSON answers, images, speech-to-text). Free: it uses 5 of your daily free requests.
+        Tests your OpenAI and Groq keys and every AI feature (main AI, backup AI, JSON answers, images, speech-to-text). It makes 5 tiny requests (3 on OpenAI, less than a cent).
       </p>
       <Button onClick={run} disabled={busy} variant="secondary" className="h-11 text-base">
         {busy ? <Loader2 className="animate-spin" /> : <FlaskConical />}

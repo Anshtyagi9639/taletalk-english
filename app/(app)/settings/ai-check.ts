@@ -2,7 +2,7 @@
 
 import { AiError, chat, pingProvider, readImage, transcribe } from "@/lib/ai";
 
-/** A 16×16 red square, to test that Gemini can see images. */
+/** A 16×16 red square, to test that the AI can see images. */
 const RED_PNG =
   "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAGUlEQVQokWO4IydHEmIY1SA3Gkp3hmvSAACaMxgQnv1u2AAAAABJRU5ErkJggg==";
 
@@ -50,7 +50,7 @@ function silentWav(): Blob {
 }
 
 /**
- * Tests every FREE AI service TaleTalk uses, with tiny requests.
+ * Tests every AI service TaleTalk uses, with tiny requests.
  * Each step uses the same code as the real features (lib/ai.ts), so a ✓ means it works in the app.
  * (Natural voices run in the browser: test them in Settings → Voice.)
  */
@@ -58,13 +58,13 @@ export async function runAiCheck(): Promise<CheckStep[]> {
   const steps: CheckStep[] = [];
 
   steps.push(
-    await step("gemini", "Gemini (main AI)", "Talk, explanations, Practice, Interview, stories", async () => {
-      const r = await pingProvider("gemini");
+    await step("openai", "OpenAI (main AI)", "Talk, explanations, Practice, Interview, stories", async () => {
+      const r = await pingProvider("openai");
       return `${r.model}: “${r.answer.slice(0, 70)}”`;
     }),
   );
   steps.push(
-    await step("groq", "Groq (backup AI)", "Used when Gemini's free daily limit is reached", async () => {
+    await step("groq", "Groq (backup AI)", "Free backup when OpenAI has no credit or is busy", async () => {
       const r = await pingProvider("groq");
       return `${r.model}: “${r.answer.slice(0, 70)}”`;
     }),
@@ -91,7 +91,7 @@ export async function runAiCheck(): Promise<CheckStep[]> {
     }),
   );
   steps.push(
-    await step("vision", "Reading images (Gemini)", "Take a photo of a book", async () => {
+    await step("vision", "Reading images (OpenAI)", "Take a photo of a book", async () => {
       const r = await readImage<{ color: string }>({
         feature: "check.vision",
         task: "Look at the image.",

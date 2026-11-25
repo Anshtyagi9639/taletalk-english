@@ -59,7 +59,7 @@ async function Settings() {
 
       <Group icon={ShieldCheck} title="Data & privacy">
         <div className="space-y-3 px-4 py-4">
-          <p className="text-base font-semibold">AI usage (free)</p>
+          <p className="text-base font-semibold">AI usage</p>
           <p className="text-base">
             <span className="text-2xl font-bold tabular-nums">{usage.today}</span> requests in the last 24 hours ·{" "}
             <span className="tabular-nums">{usage.calls}</span> this month
@@ -83,10 +83,11 @@ async function Settings() {
         </div>
         <div className="space-y-1 px-4 py-4 text-sm text-muted-foreground">
           <p>
-            Everything is free: Gemini first, Groq when Gemini&apos;s free daily limit is used up. Voices run on your device and do not count.
+            OpenAI answers first (paid per use on your OpenAI API account — see platform.openai.com → Usage). Free Groq takes over if
+            OpenAI has no credit or is busy. Voices run on your device and do not count.
           </p>
           <p>
-            Free Gemini may use requests to improve Google products, so <strong className="text-foreground">never type passwords or private details</strong>. Your books,
+            Your practice text is sent to the AI service, so <strong className="text-foreground">never type passwords or private details</strong>. Your books,
             words and progress are private to your account.
           </p>
         </div>

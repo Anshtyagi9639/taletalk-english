@@ -19,8 +19,8 @@ Build step by step. After each phase, run the app, fix errors, and tell me what 
 | Framework | Next.js (latest, App Router) + TypeScript | Frontend + backend in one project |
 | UI | Tailwind CSS + shadcn/ui | Clean, mobile friendly |
 | Database + file storage | Supabase (free tier: Postgres + Storage) | Store books, progress, uploads |
-| AI (100% FREE, see REDESIGN.md) | Google Gemini free tier (main) + Groq free tier (backup on 429/errors) | Chat, grammar, stories, interview |
-| Image reading (book cover photo) | Gemini (Flash-Lite reads images) | Read title/author from a photo |
+| AI (main: paid OpenAI API, decided Nov 2026) | OpenAI API via official `openai` SDK (main) + Groq free tier (backup on no credit/429/errors) | Chat, grammar, stories, interview |
+| Image reading (book cover photo) | OpenAI (OPENAI_MODEL must read images) | Read title/author from a photo |
 | Speech-to-text | Browser Web Speech API (Talk, live) + Groq Whisper free (Speak, Interview) | Check my speaking |
 | Text-to-speech | Kokoro (`kokoro-js`) in the browser, cached in IndexedDB (+ browser speechSynthesis fallback) | Listen to stories |
 | Book search | Gutendex API (Project Gutenberg) + Open Library API | Free public-domain books and book info |
@@ -30,8 +30,8 @@ Build step by step. After each phase, run the app, fix errors, and tell me what 
 
 ### Environment variables (`.env.local`, never commit)
 ```
-GEMINI_API_KEY=          # free: aistudio.google.com → Get API key
-GEMINI_MODEL=gemini-3.5-flash-lite
+OPENAI_API_KEY=          # platform.openai.com → API keys (paid per use; separate from ChatGPT Plus)
+OPENAI_MODEL=gpt-6-luna  # tested: strict JSON schema + images
 GROQ_API_KEY=            # free: console.groq.com → API Keys
 GROQ_MODEL=openai/gpt-oss-120b
 GROQ_STT_MODEL=whisper-large-v3-turbo
@@ -40,7 +40,7 @@ NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=   # new Supabase "publishable" key
 SUPABASE_SECRET_KEY=                    # new Supabase "secret" key (server only)
 ```
 - AI keys are used ONLY on the server. Never send them to the browser.
-- 100% free: no paid API or paid package (see REDESIGN.md §0). No OpenAI.
+- Only paid service: the OpenAI API (my decision, Nov 2026). Everything else stays free; no other paid API or package.
 - All model names come from env vars.
 - Create `.env.example` and add `.env*.local` to `.gitignore`.
 
@@ -268,7 +268,7 @@ Put SQL in `supabase/migrations/` so I can paste it into the Supabase SQL editor
 - Full-text search index on `chapters.content`. Cache AI summary/questions on `chapters`.
 - Login page has a "Create an account" option (sign-up). Keep Supabase sign-ups ON and
   "Confirm email" OFF (free email service allows only ~2 emails per hour).
-- Check the Gemini / Groq model pages when a model changes and put names in `.env.local`. Never send passwords or private data to the AI (free Gemini may use it).
+- Check the OpenAI / Groq model pages when a model changes and put names in `.env.local`. Never send passwords or private data to the AI.
 
 Next.js version rules: @AGENTS.md
 - Design system (REDESIGN Step 3): all tokens in `app/globals.css` (indigo #4F46E5, warm amber, page #F8F7F4,

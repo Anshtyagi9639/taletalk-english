@@ -1,13 +1,15 @@
 import "server-only";
+import OpenAI from "openai";
 import { createClient } from "@/lib/supabase/server";
 import { GRAMMAR_CHECK, systemPrompt } from "@/lib/prompts";
 
 /**
  * All AI calls go through this file (server only: API keys never reach the browser).
- * 100% FREE stack:
- *   - Text + images: Google Gemini free tier (GEMINI_MODEL, e.g. Flash-Lite).
- *   - Backup for text: Groq free tier (GROQ_MODEL). Used automatically when Gemini is
- *     over its free limit, busy, or not set up. (Groq's free models cannot read images.)
+ * Providers:
+ *   - Text + images: OpenAI API (OPENAI_API_KEY, OPENAI_MODEL). Paid per use (API billing,
+ *     separate from a ChatGPT subscription).
+ *   - Backup for text: Groq free tier (GROQ_MODEL). Used automatically when OpenAI is
+ *     out of credit, over its rate limit, busy, or not set up. (Groq cannot read images.)
  *   - Speech-to-text: Groq Whisper (GROQ_STT_MODEL), free tier.
  *   - Voices are NOT here: they run free in the browser (Kokoro, see lib/tts/).
  * Every call: checks login → our own rate limit → provider → saves usage in `ai_usage`.
@@ -17,19 +19,17 @@ import { GRAMMAR_CHECK, systemPrompt } from "@/lib/prompts";
  *   transcribe()    speech → text
  *   readImage()     photo → text / JSON (e.g. book title + author)
  *
- * Privacy: the free Gemini tier may use what we send to improve Google products,
- * so features only send English practice text — never passwords or private data.
+ * Privacy: features only send English practice text — never passwords or private data.
  */
 
 // ---------------------------------------------------------------------------
 // Settings
 // ---------------------------------------------------------------------------
 
-/** Our own limits per user (counted in ai_usage), below the free provider limits. */
+/** Our own limits per user (counted in ai_usage): protects the OpenAI bill and the free Groq tier. */
 const LIMITS = { perMinute: 20, perDay: 1500 };
 const TIMEOUT_MS = 60_000;
 
-const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 const GROQ_URL = "https://api.groq.com/openai/v1";
 
 /** Friendly error. `message` is safe to show to the user. */
@@ -40,24 +40,28 @@ export class AiError extends Error {
   }
 }
 
-/** An error from Gemini or Groq, with the HTTP status. */
+type Provider = "openai" | "groq";
+
+/** An error from OpenAI or Groq, with the HTTP status (and OpenAI's error code, e.g. "insufficient_quota"). */
 class ProviderError extends Error {
   constructor(
-    readonly provider: "gemini" | "groq",
+    readonly provider: Provider,
     readonly status: number,
     message: string,
+    readonly code?: string,
   ) {
     super(message);
     this.name = "ProviderError";
   }
 }
 
-const DAILY_LIMIT = "Daily free AI limit reached. Please try again later (it resets every day).";
+const DAILY_LIMIT = "Daily AI limit reached. Please try again later (it resets every day).";
+const NO_CREDIT = "Your OpenAI account has no API credit. Add credit at platform.openai.com → Billing (a ChatGPT subscription does not include API use).";
 
 type KeyCheck = { name: string; prefixes: string[]; url: string };
 const KEYS = {
-  // Google keys: old format "AIza…", new format "AQ.…".
-  gemini: { name: "GEMINI_API_KEY", prefixes: ["AIza", "AQ."], url: "aistudio.google.com → Get API key" },
+  // OpenAI secret keys: "sk-proj-…" (project keys) or older "sk-…".
+  openai: { name: "OPENAI_API_KEY", prefixes: ["sk-"], url: "platform.openai.com → API keys" },
   groq: { name: "GROQ_API_KEY", prefixes: ["gsk_"], url: "console.groq.com → API Keys" },
 } satisfies Record<string, KeyCheck>;
 
@@ -69,12 +73,13 @@ function key(which: keyof typeof KEYS): string | null {
   if (/^["']|["']$/.test(value)) throw new AiError(`Remove the quotes around ${k.name} in .env.local (write it without " or ').`);
   if (/\s/.test(value)) throw new AiError(`${k.name} in .env.local has a space or line break inside. Copy it again in one piece.`);
   if (!k.prefixes.some((p) => value.startsWith(p))) {
-    throw new AiError(`${k.name} does not look right (it should start with ${k.prefixes.join(" or ")}). Get a free key at ${k.url}.`);
+    throw new AiError(`${k.name} does not look right (it should start with ${k.prefixes.join(" or ")}). Get a key at ${k.url}.`);
   }
   return value;
 }
 
-const geminiModel = () => process.env.GEMINI_MODEL?.trim() || "gemini-3.5-flash-lite";
+/** Default tested Nov 2026: strict JSON + reads images. Change with OPENAI_MODEL (see .env.example). */
+const openaiModel = () => process.env.OPENAI_MODEL?.trim() || "gpt-6-luna";
 const groqModel = () => process.env.GROQ_MODEL?.trim() || "openai/gpt-oss-120b";
 const groqSttModel = () => process.env.GROQ_STT_MODEL?.trim() || "whisper-large-v3-turbo";
 
@@ -111,7 +116,7 @@ async function logUsage(ctx: Ctx, feature: string, model: string, u: Usage) {
     input_tokens: u.inputTokens ?? 0,
     output_tokens: u.outputTokens ?? 0,
     audio_seconds: u.audioSeconds ?? 0,
-    cost_usd: 0, // free tiers
+    cost_usd: 0, // not tracked here: see platform.openai.com → Usage for the real OpenAI cost
   });
   if (error) console.error("ai_usage insert failed:", error.message); // never fail the request because of the log
 }
@@ -121,23 +126,24 @@ function friendly(err: unknown): AiError {
   if (err instanceof AiError) return err;
   if (err instanceof ProviderError) {
     console.error(`${err.provider} error ${err.status}:`, err.message.slice(0, 300));
-    const name = err.provider === "gemini" ? "Gemini" : "Groq";
+    const name = err.provider === "openai" ? "OpenAI" : "Groq";
     const k = KEYS[err.provider];
+    if (err.code === "insufficient_quota") return new AiError(NO_CREDIT, { cause: err });
     if (err.status === 429) return new AiError(DAILY_LIMIT, { cause: err });
     if (err.status === 401 || err.status === 403 || /api[_ ]?key/i.test(err.message)) {
-      return new AiError(`The ${name} key is not correct. Make a new free key at ${k.url}, put it in .env.local as ${k.name}=…, then restart the app.`, { cause: err });
+      return new AiError(`The ${name} key is not correct. Make a new key at ${k.url}, put it in .env.local as ${k.name}=…, then restart the app.`, { cause: err });
     }
-    if (err.status === 404 || /model/i.test(err.message) && /not.*(found|exist|supported)/i.test(err.message)) {
-      return new AiError(`${name} does not know this model name. Please check ${err.provider === "gemini" ? "GEMINI_MODEL" : "GROQ_MODEL"} in .env.local.`, { cause: err });
+    if (err.status === 404 || err.code === "model_not_found" || /model/i.test(err.message) && /not.*(found|exist|supported)/i.test(err.message)) {
+      return new AiError(`${name} does not know this model name. Please check ${err.provider === "openai" ? "OPENAI_MODEL" : "GROQ_MODEL"} in .env.local.`, { cause: err });
     }
-    if (err.status >= 500 || err.status === 0) return new AiError("The free AI service is busy. Please try again in a minute.", { cause: err });
+    if (err.status >= 500 || err.status === 0) return new AiError("The AI service is busy. Please try again in a minute.", { cause: err });
     return new AiError("The AI could not answer this. Please try again.", { cause: err });
   }
   console.error("AI call failed:", err);
   return new AiError("The AI could not answer. Please check your internet and try again.", { cause: err });
 }
 
-async function post(provider: "gemini" | "groq", url: string, init: RequestInit) {
+async function post(provider: Provider, url: string, init: RequestInit) {
   let res: Response;
   try {
     res = await fetch(url, { ...init, method: "POST", signal: AbortSignal.timeout(TIMEOUT_MS), cache: "no-store" });
@@ -146,9 +152,7 @@ async function post(provider: "gemini" | "groq", url: string, init: RequestInit)
   }
   if (!res.ok) {
     const body = await res.text().catch(() => "");
-    // Gemini says "RESOURCE_EXHAUSTED" for an empty free quota.
-    const status = /RESOURCE_EXHAUSTED|quota/i.test(body) && res.status === 400 ? 429 : res.status;
-    throw new ProviderError(provider, status, body.slice(0, 1000));
+    throw new ProviderError(provider, res.status, body.slice(0, 1000));
   }
   return res.json();
 }
@@ -164,63 +168,67 @@ export type JsonSchema = { name: string; schema: Record<string, unknown> };
 type Request = { system: string; messages: AiMessage[]; schema?: JsonSchema; maxTokens: number };
 type Answer = { text: string; model: string; inputTokens?: number; outputTokens?: number };
 
-/**
- * How Gemini gets the JSON schema. "json" = responseJsonSchema (full JSON Schema).
- * If Gemini refuses that field, we fall back to "prompt": JSON mode + the schema in the prompt.
- */
-let geminiSchemaMode: "json" | "prompt" = "json";
+let openaiClient: { key: string; client: OpenAI } | null = null;
 
-async function callGemini(apiKey: string, req: Request): Promise<Answer> {
-  const model = geminiModel();
-  const schemaInPrompt = req.schema && geminiSchemaMode === "prompt";
-  const system = schemaInPrompt
-    ? `${req.system}\n\nAnswer ONLY with JSON that matches this JSON Schema:\n${JSON.stringify(req.schema!.schema)}`
-    : req.system;
-  const body = {
-    systemInstruction: { parts: [{ text: system }] },
-    contents: req.messages.map((m) => {
-      const parts: Record<string, unknown>[] = [{ text: m.content }];
-      const img = m.image?.match(/^data:([^;]+);base64,(.+)$/);
-      if (img) parts.push({ inlineData: { mimeType: img[1], data: img[2] } });
-      return { role: m.role === "assistant" ? "model" : "user", parts };
-    }),
-    generationConfig: {
-      // Newer models may "think" before answering; leave room for that.
-      maxOutputTokens: req.maxTokens * 2,
-      ...(req.schema && {
-        responseMimeType: "application/json",
-        ...(geminiSchemaMode === "json" && { responseJsonSchema: req.schema.schema }),
-      }),
-    },
-  };
+/** One SDK client per key (no automatic retries: on failure we switch to Groq instead). */
+function openai(apiKey: string) {
+  if (openaiClient?.key !== apiKey) openaiClient = { key: apiKey, client: new OpenAI({ apiKey, maxRetries: 0, timeout: TIMEOUT_MS }) };
+  return openaiClient.client;
+}
 
-  let data;
+/** Models that refused `reasoning_effort` (non-reasoning models): remembered until restart. */
+const noReasoningEffort = new Set<string>();
+
+async function callOpenAI(apiKey: string, req: Request): Promise<Answer> {
+  const model = openaiModel();
+  const useEffort = !noReasoningEffort.has(model);
+  let data: OpenAI.Chat.Completions.ChatCompletion;
   try {
-    data = await post("gemini", `${GEMINI_URL}/${encodeURIComponent(model)}:generateContent`, {
-      headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify(body),
+    data = await openai(apiKey).chat.completions.create({
+      model,
+      messages: [
+        { role: "system", content: req.system },
+        ...req.messages.map((m): OpenAI.Chat.Completions.ChatCompletionMessageParam =>
+          m.role === "assistant"
+            ? { role: "assistant", content: m.content }
+            : {
+                role: "user",
+                content: m.image
+                  ? [
+                      { type: "text", text: m.content },
+                      { type: "image_url", image_url: { url: m.image } },
+                    ]
+                  : m.content,
+              },
+        ),
+      ],
+      // Reasoning models "think" first; leave room for that.
+      max_completion_tokens: req.maxTokens * 2,
+      // "low" keeps answers fast on reasoning models; dropped automatically for models without it.
+      ...(useEffort && { reasoning_effort: "low" as const }),
+      ...(req.schema && { response_format: { type: "json_schema" as const, json_schema: { ...req.schema, strict: true } } }),
     });
   } catch (err) {
-    if (err instanceof ProviderError && err.status === 400 && req.schema && geminiSchemaMode === "json" && /responseJsonSchema|schema/i.test(err.message)) {
-      geminiSchemaMode = "prompt"; // remembered until restart
-      return callGemini(apiKey, req);
+    if (err instanceof OpenAI.APIError) {
+      if (useEffort && err.status === 400 && /reasoning/i.test(err.message)) {
+        noReasoningEffort.add(model);
+        return callOpenAI(apiKey, req);
+      }
+      throw new ProviderError("openai", err.status ?? 0, err.message.slice(0, 1000), typeof err.code === "string" ? err.code : undefined);
     }
-    throw err;
+    // Timeout or network problem (the message never contains the key).
+    throw new ProviderError("openai", 0, err instanceof Error ? err.message : "network error");
   }
 
-  if (data.promptFeedback?.blockReason) throw new AiError("Sorry, the AI cannot help with this text.");
-  const cand = data.candidates?.[0];
-  const text = (cand?.content?.parts ?? [])
-    .filter((p: { thought?: boolean; text?: string }) => !p.thought && typeof p.text === "string")
-    .map((p: { text: string }) => p.text)
-    .join("")
-    .trim();
+  const choice = data.choices?.[0];
+  if (choice?.message?.refusal) throw new AiError("Sorry, the AI cannot help with this text.");
+  const text = choice?.message?.content?.trim();
   if (!text) {
-    if (cand?.finishReason === "MAX_TOKENS") throw new AiError("The answer was too long. Please try a shorter text.");
-    if (cand?.finishReason === "SAFETY") throw new AiError("Sorry, the AI cannot help with this text.");
-    throw new ProviderError("gemini", 502, `empty answer (${cand?.finishReason ?? "no candidate"})`);
+    if (choice?.finish_reason === "length") throw new AiError("The answer was too long. Please try a shorter text.");
+    if (choice?.finish_reason === "content_filter") throw new AiError("Sorry, the AI cannot help with this text.");
+    throw new ProviderError("openai", 502, `empty answer (${choice?.finish_reason ?? "no choice"})`);
   }
-  return { text, model, inputTokens: data.usageMetadata?.promptTokenCount, outputTokens: data.usageMetadata?.candidatesTokenCount };
+  return { text, model: data.model || model, inputTokens: data.usage?.prompt_tokens, outputTokens: data.usage?.completion_tokens };
 }
 
 async function callGroq(apiKey: string, req: Request): Promise<Answer> {
@@ -246,40 +254,40 @@ async function callGroq(apiKey: string, req: Request): Promise<Answer> {
 }
 
 /**
- * Gemini first; Groq if Gemini is over its free limit, busy, broken, or not set up.
- * Images need Gemini (Groq's free models cannot read images).
+ * OpenAI first; Groq (free) if OpenAI is out of credit, rate-limited, busy, broken, or not set up.
+ * Images need OpenAI (Groq cannot read images).
  */
 async function complete(req: Request): Promise<Answer> {
   const groqKey = key("groq");
   const hasImage = req.messages.some((m) => m.image);
-  let geminiKey: string | null;
+  let openaiKey: string | null;
   try {
-    geminiKey = key("gemini");
+    openaiKey = key("openai");
   } catch (err) {
-    // A broken Gemini key should not stop the app when Groq can answer.
+    // A broken OpenAI key should not stop the app when Groq can answer.
     if (!groqKey || hasImage) throw err;
-    console.warn("Gemini key problem, using Groq:", (err as Error).message);
-    geminiKey = null;
+    console.warn("OpenAI key problem, using Groq:", (err as Error).message);
+    openaiKey = null;
   }
-  if (!geminiKey && (!groqKey || hasImage)) {
+  if (!openaiKey && (!groqKey || hasImage)) {
     throw new AiError(
       hasImage
-        ? "Reading photos needs a free Gemini key. Add GEMINI_API_KEY to .env.local (aistudio.google.com → Get API key)."
-        : "AI is not set up yet. Add a free GEMINI_API_KEY (and GROQ_API_KEY as backup) to .env.local.",
+        ? "Reading photos needs an OpenAI key. Add OPENAI_API_KEY to .env.local (platform.openai.com → API keys)."
+        : "AI is not set up yet. Add OPENAI_API_KEY (and a free GROQ_API_KEY as backup) to .env.local.",
     );
   }
-  if (geminiKey) {
+  if (openaiKey) {
     try {
-      return await callGemini(geminiKey, req);
+      return await callOpenAI(openaiKey, req);
     } catch (err) {
       if (err instanceof AiError || !groqKey || hasImage) throw err;
-      console.warn("Gemini failed, trying Groq:", err instanceof ProviderError ? `${err.status} ${err.message.slice(0, 120)}` : err);
+      console.warn("OpenAI failed, trying Groq:", err instanceof ProviderError ? `${err.status} ${err.code ?? ""} ${err.message.slice(0, 120)}` : err);
       try {
         return await callGroq(groqKey, req);
       } catch (groqErr) {
-        // Both over their free limit → one clear message.
+        // Both over their limit → one clear message (or the OpenAI "no credit" message).
         if (err instanceof ProviderError && groqErr instanceof ProviderError && err.status === 429 && groqErr.status === 429) {
-          throw new AiError(DAILY_LIMIT);
+          throw new AiError(err.code === "insufficient_quota" ? NO_CREDIT : DAILY_LIMIT);
         }
         throw groqErr instanceof ProviderError && groqErr.status === 429 ? err : groqErr;
       }
@@ -421,7 +429,7 @@ export async function transcribe(
 }
 
 // ---------------------------------------------------------------------------
-// readImage()  (photo → text or JSON, Gemini)
+// readImage()  (photo → text or JSON, OpenAI)
 // ---------------------------------------------------------------------------
 
 type ImageOptions = {
@@ -442,16 +450,16 @@ export async function readImage<T>(opts: ImageOptions & { schema?: JsonSchema })
 }
 
 /** Settings → AI check: one tiny request to ONE provider (to test each key on its own). */
-export async function pingProvider(which: "gemini" | "groq"): Promise<{ model: string; answer: string }> {
+export async function pingProvider(which: Provider): Promise<{ model: string; answer: string }> {
   const ctx = await guard();
   try {
     const apiKey = key(which);
     if (!apiKey) {
       const k = KEYS[which];
-      throw new AiError(`${k.name} is not in .env.local yet. Get a free key at ${k.url}.`);
+      throw new AiError(`${k.name} is not in .env.local yet. Get a key at ${k.url}.`);
     }
     const req: Request = { system: "Answer in one short sentence.", messages: [{ role: "user", content: "Say hello to an English learner." }], maxTokens: 200 };
-    const answer = which === "gemini" ? await callGemini(apiKey, req) : await callGroq(apiKey, req);
+    const answer = which === "openai" ? await callOpenAI(apiKey, req) : await callGroq(apiKey, req);
     await logUsage(ctx, `check.${which}`, answer.model, { inputTokens: answer.inputTokens, outputTokens: answer.outputTokens });
     return { model: answer.model, answer: answer.text };
   } catch (err) {
