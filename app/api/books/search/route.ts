@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { createClient } from "@/lib/supabase/server";
+import { getCurrentUser } from "@/lib/session";
 import { searchClassics, type SearchMode } from "@/lib/books/gutenberg";
 import { searchOpenLibrary } from "@/lib/books/openlibrary";
 
@@ -8,9 +8,8 @@ import { searchOpenLibrary } from "@/lib/books/openlibrary";
  * Searches free classic books (Gutenberg) and book info (Open Library) at the same time.
  */
 export async function GET(request: NextRequest) {
-  const supabase = await createClient();
-  const { data } = await supabase.auth.getClaims();
-  if (!data?.claims) return NextResponse.json({ error: "Please log in again." }, { status: 401 });
+  const user = await getCurrentUser().catch(() => null);
+  if (!user) return NextResponse.json({ error: "Please log in again." }, { status: 401 });
 
   const q = request.nextUrl.searchParams.get("q")?.trim().slice(0, 100) ?? "";
   const mode: SearchMode = request.nextUrl.searchParams.get("mode") === "topic" ? "topic" : "all";

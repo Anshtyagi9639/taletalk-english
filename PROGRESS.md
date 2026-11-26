@@ -374,3 +374,26 @@ Key findings (Nov 2026, from public sources; check the AI Studio / Groq console 
 - Daily story uses "words I keep getting wrong".
 - New TTS model before `gpt-4o-mini-tts` shuts down (6 Jan 2027) — only `speak()` in `lib/ai.ts`.
 - Offline reading (service worker), covers for uploaded EPUBs.
+
+## ✅ Database: Supabase → MongoDB Atlas + Better Auth (Nov 2026, not committed yet)
+- Login: Better Auth (email + password, scrypt hashes, httpOnly cookies, sessions in MongoDB,
+  rate limits: 5 logins/min and 5 sign-ups/hour per IP). Old Supabase accounts: sign up again with the same email.
+- Data: same 13 tables as MongoDB collections (+ indexes), every query limited to my user_id (`lib/db/scoped.ts`).
+- Uploads: read in the browser, only the text is saved (no original files).
+- Reliability: 5 s timeouts, driver retries, a broken client is replaced, `/api/health`, friendly "can't reach the database".
+- Tests (real, against the Atlas cluster, test database deleted afterwards): `scripts/test-e2e.mjs` 44/44.
+- Not done yet: copying old Supabase data (Supabase is offline) — `scripts/migrate-from-supabase.mjs` is ready.
+
+## ✅ Talk to a Friend (Nov 2026, not committed yet)
+- `/friend`: 6 scenario groups (45 scenarios), Just Talk / Practise & Improve, Help me reply (10 intentions),
+  Make it natural, Change scenario, summary on request, optional timer, confidence 1-5, delete history.
+- Voice: Start Talking → listen → reply spoken → listen again; pause, stop, replay, mute, switch to text.
+- Tests: `scripts/test-friend.mjs` 42/42 (voice loop tested with a fake speech engine; real mic/speaker not tested).
+
+## ✅ Watch & Read (Nov 2026, not committed yet)
+- Reader → Watch & Read: YouTube link → official player; transcript by paste or TXT/VTT/SRT upload
+  (YouTube's API gives captions only to the owner — optional "import my own captions" with Google sign-in).
+- Reader view: paragraphs, speakers, times, follow-along highlight, tap to jump, search, text size, spacing, copy, TXT download.
+- Tools: explain simply, vocabulary (+ save word), summary, quiz, practise speaking. History: save, reopen, rename, delete.
+- Tests: helpers 20/20, browser 50/50 (fake YouTube player); login/database 44/44 and Talk to a Friend 42/42 still pass.
+

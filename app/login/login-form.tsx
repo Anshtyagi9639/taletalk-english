@@ -6,34 +6,46 @@ import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { createClient } from "@/lib/supabase/client";
-
 type Mode = "login" | "signup";
 
-/** Shortest password we accept (Supabase's default minimum is 6). */
+/** Shortest password we accept (also set in lib/auth.ts). */
 const MIN_PASSWORD = 8;
 
-/** Turns Supabase error messages into simple, friendly English. */
-function friendlyError(message: string, mode: Mode) {
-  const m = message.toLowerCase();
-  if (m.includes("invalid login")) return "Wrong email or password. Please try again.";
-  if (m.includes("email not confirmed")) return "Please confirm your email first. Check your inbox.";
-  if (m.includes("already registered") || m.includes("already exists"))
-    return "This email already has an account. Please log in.";
-  if (m.includes("signups not allowed") || m.includes("signup is disabled"))
-    return "New accounts are turned off. Turn on sign-ups in Supabase first.";
-  if (m.includes("sending") && m.includes("email"))
-    return "We could not send the confirmation email. In Supabase, turn off \"Confirm email\" or set up your own email (SMTP).";
-  if (m.includes("email rate limit"))
-    return "Supabase can send only a few emails per hour. Wait an hour, or turn off \"Confirm email\" in Supabase.";
-  if (m.includes("email") && (m.includes("invalid") || m.includes("not authorized")))
-    return "This email address cannot be used. Please try another email.";
-  if (m.includes("password")) return `Please use a stronger password (at least ${MIN_PASSWORD} characters).`;
-  if (m.includes("fetch") || m.includes("network")) return "Cannot connect. Please check your internet.";
-  if (m.includes("rate") || m.includes("too many")) return "Too many tries. Please wait a minute.";
+type AuthError = { status: number; code?: string; message?: string };
+
+/** Turns login errors (Better Auth codes) into simple, friendly English. */
+function friendlyError(err: AuthError, mode: Mode) {
+  const code = err.code ?? "";
+  if (err.status === 429) return "Too many tries. Please wait a minute and try again.";
+  if (err.status === 0) return "Cannot connect. Please check your internet.";
+  if (code === "AUTH_NOT_CONFIGURED") return "Login is not set up on this server yet (BETTER_AUTH_URL / BETTER_AUTH_SECRET).";
+  if (err.status === 503 || code === "DB_DOWN") return "We can't reach the database right now. Please try again in a minute.";
+  if (code === "INVALID_EMAIL_OR_PASSWORD") return "Wrong email or password. Please try again.";
+  if (code.startsWith("USER_ALREADY_EXISTS")) return "This email already has an account. Please log in.";
+  if (code === "INVALID_EMAIL") return "This email address looks wrong. Please check it.";
+  if (code === "PASSWORD_TOO_SHORT") return `Password must be at least ${MIN_PASSWORD} characters.`;
+  if (code === "PASSWORD_TOO_LONG") return "This password is too long (max 128 characters).";
   return mode === "login"
     ? "Sorry, we could not log you in. Please try again."
     : "Sorry, we could not create your account. Please try again.";
+}
+
+/** Calls a Better Auth route (/api/auth/...). The server sets the httpOnly login cookie. */
+async function callAuth(path: string, body: object): Promise<AuthError | null> {
+  let res: Response;
+  try {
+    res = await fetch(`/api/auth/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      credentials: "same-origin",
+    });
+  } catch {
+    return { status: 0 };
+  }
+  if (res.ok) return null;
+  const data = (await res.json().catch(() => ({}))) as { code?: string; message?: string };
+  return { status: res.status, code: data.code, message: data.message };
 }
 
 /** One form for both "Log in" and "Create account". */
@@ -45,9 +57,8 @@ export function LoginForm() {
   const [confirm, setConfirm] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Supabase's own words, shown small under the friendly message (helps fix problems).
+  // The error code, shown small under the friendly message (helps fix problems).
   const [detail, setDetail] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
 
   const isSignup = mode === "signup";
 
@@ -55,7 +66,6 @@ export function LoginForm() {
     setMode(next);
     setError(null);
     setDetail(null);
-    setNotice(null);
     setConfirm("");
   }
 
@@ -63,7 +73,6 @@ export function LoginForm() {
     e.preventDefault();
     setError(null);
     setDetail(null);
-    setNotice(null);
 
     if (isSignup) {
       if (password.length < MIN_PASSWORD) {
@@ -77,41 +86,19 @@ export function LoginForm() {
     }
 
     setLoading(true);
-    try {
-      const auth = createClient().auth;
-
-      if (isSignup) {
-        const { data, error } = await auth.signUp({
-          email,
-          password,
-          // The link in the confirmation email comes back here.
-          options: { emailRedirectTo: `${window.location.origin}/auth/confirm` },
-        });
-        if (error) throw error;
-        // Supabase returns an empty identities list when the email is already used.
-        if (data.user && data.user.identities?.length === 0) {
-          throw new Error("already registered");
-        }
-        if (!data.session) {
-          // Email confirmation is ON in Supabase: the user must click the link first.
-          setNotice("Account created! Check your email and click the link to confirm it.");
-          setLoading(false);
-          return;
-        }
-      } else {
-        const { error } = await auth.signInWithPassword({ email, password });
-        if (error) throw error;
-      }
-
-      router.replace("/");
-      router.refresh();
-    } catch (err) {
-      const raw = err instanceof Error ? err.message : String(err);
-      console.error(`[${mode}] Supabase error:`, err);
-      setError(friendlyError(raw, mode));
-      setDetail(raw || null);
+    const cleanEmail = email.trim().toLowerCase();
+    const err = isSignup
+      ? await callAuth("sign-up/email", { email: cleanEmail, password, name: cleanEmail.split("@")[0] })
+      : await callAuth("sign-in/email", { email: cleanEmail, password });
+    if (err) {
+      console.error(`[${mode}] login error:`, err.status, err.code);
+      setError(friendlyError(err, mode));
+      setDetail(err.code ? `${err.code} (${err.status})` : err.status ? `HTTP ${err.status}` : null);
       setLoading(false);
+      return;
     }
+    router.replace("/");
+    router.refresh();
   }
 
   return (
@@ -167,11 +154,6 @@ export function LoginForm() {
           <p>{error}</p>
           {detail && <p className="mt-1 text-sm opacity-80">Details: {detail}</p>}
         </div>
-      )}
-      {notice && (
-        <p role="status" className="rounded-lg bg-muted p-3 text-base">
-          {notice}
-        </p>
       )}
 
       <Button type="submit" disabled={loading} className="h-12 w-full text-base">

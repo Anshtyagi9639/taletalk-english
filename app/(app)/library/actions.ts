@@ -1,26 +1,27 @@
 "use server";
 
-import { createClient } from "@/lib/supabase/server";
 import { cleanGutenbergText } from "@/lib/books/clean";
 import { downloadGutenbergText, getGutenbergMeta } from "@/lib/books/gutenberg";
 import { genreFromSubjects, levelFromChapters } from "@/lib/books/levels";
-import { parseBookFile, ParseError } from "@/lib/books/parse";
-import { uploadExt } from "@/lib/books/upload-types";
-import { isUuid } from "@/lib/books/queries";
-import { saveBookWithChapters } from "@/lib/books/save";
-import { splitIntoChapters } from "@/lib/books/split";
+import { isUuid, READY_BOOK } from "@/lib/books/queries";
+import { addProgressRow, chapterDocs, deleteBookData, saveBookWithChapters } from "@/lib/books/save";
+import { countWords, splitIntoChapters } from "@/lib/books/split";
 import { findStarter } from "@/lib/books/starters";
-import type { ReadingStatus } from "@/lib/books/types";
+import type { ChapterDraft, ReadingStatus } from "@/lib/books/types";
+import { DB_DOWN, isDbDown, logDbError } from "@/lib/db/mongo";
+import { isDuplicate } from "@/lib/db/scoped";
+import { userDb } from "@/lib/session";
 
 export type ActionResult<T = object> = ({ ok: true } & T) | { ok: false; error: string };
 
-/** The logged-in user's id, or null. */
-async function currentUserId(supabase: Awaited<ReturnType<typeof createClient>>) {
-  const { data } = await supabase.auth.getClaims();
-  return (data?.claims?.sub as string | undefined) ?? null;
-}
-
 const LOGIN_AGAIN = "Please log in again.";
+const BAD_UPLOAD = "Something is wrong with this upload.";
+
+/** A friendly message for any database error. */
+function dbFail(where: string, err: unknown, fallback: string): { ok: false; error: string } {
+  logDbError(where, err);
+  return { ok: false, error: isDbDown(err) ? DB_DOWN : fallback };
+}
 
 /**
  * Adds a free classic book from Project Gutenberg:
@@ -31,20 +32,16 @@ export async function addGutenbergBook(
 ): Promise<ActionResult<{ bookId: string; title: string; chapters: number; already: boolean }>> {
   if (!Number.isInteger(gutenbergId) || gutenbergId <= 0) return { ok: false, error: "This book number is not valid." };
 
-  const supabase = await createClient();
-  if (!(await currentUserId(supabase))) return { ok: false, error: LOGIN_AGAIN };
-
-  // Already in my library? Then just open it.
-  const { data: existing } = await supabase
-    .from("books")
-    .select("id, title, chapter_count")
-    .eq("gutenberg_id", gutenbergId)
-    .maybeSingle();
-  if (existing) {
-    return { ok: true, bookId: existing.id, title: existing.title, chapters: existing.chapter_count, already: true };
-  }
-
   try {
+    const db = await userDb();
+    if (!db) return { ok: false, error: LOGIN_AGAIN };
+
+    // Already in my library? Then just open it.
+    const existing = await db.books.findOne({ gutenberg_id: gutenbergId }, { projection: { title: 1, chapter_count: 1 } });
+    if (existing) {
+      return { ok: true, bookId: existing._id as unknown as string, title: existing.title, chapters: existing.chapter_count, already: true };
+    }
+
     const meta = await getGutenbergMeta(gutenbergId);
     if (!meta) return { ok: false, error: "We could not find this book on Project Gutenberg." };
     // Copyright rule: full text only for public-domain books.
@@ -59,7 +56,7 @@ export async function addGutenbergBook(
 
     const starter = findStarter(gutenbergId);
     const bookId = await saveBookWithChapters(
-      supabase,
+      db,
       {
         title: starter?.title ?? meta.title,
         author: starter?.author ?? meta.author,
@@ -75,7 +72,9 @@ export async function addGutenbergBook(
     );
     return { ok: true, bookId, title: starter?.title ?? meta.title, chapters: chapters.length, already: false };
   } catch (err) {
-    console.error(`addGutenbergBook(${gutenbergId}) failed:`, err);
+    if (isDuplicate(err)) return { ok: false, error: "This book is already in your library. Please reload the page." };
+    if (isDbDown(err)) return dbFail("addGutenbergBook", err, "");
+    console.error(`addGutenbergBook(${gutenbergId}) failed:`, err instanceof Error ? err.message : err);
     const message = err instanceof Error ? err.message : "";
     if (/too big/i.test(message)) return { ok: false, error: "This book is too big to add." };
     if (/plain-text/i.test(message)) return { ok: false, error: "This book has no plain-text version." };
@@ -86,121 +85,184 @@ export async function addGutenbergBook(
   }
 }
 
-/**
- * Reads a book file I uploaded to Storage ("books" bucket): parse → chapters → save.
- * The browser uploads the file first (big files cannot pass through our server).
- * If the file cannot be read, it is deleted again and I get a clear message.
- */
-export async function processUpload(
-  path: string,
-  fileName: string,
-): Promise<ActionResult<{ bookId: string; title: string; chapters: number }>> {
-  const supabase = await createClient();
-  const userId = await currentUserId(supabase);
-  if (!userId) return { ok: false, error: LOGIN_AGAIN };
-  // Only my own folder, and only a file name we made: <user_id>/<uuid>.<ext>
-  const ext = uploadExt(fileName);
-  if (!ext || !new RegExp(`^${userId}/[0-9a-f-]{36}\\.${ext}$`).test(path)) {
-    return { ok: false, error: "Something is wrong with this upload." };
+// ---------------------------------------------------------------------------
+// Upload my own book. The browser reads the file (PDF/EPUB/DOCX/TXT) and sends only the
+// text, in parts (Vercel allows 4.5 MB per request). The original file is not stored.
+// 1. startUpload → a hidden book   2. addUploadChapters (many times)   3. finishUpload → visible
+// ---------------------------------------------------------------------------
+
+/** The most text one chapter may have (the parser makes ~5,000-word chapters). */
+const MAX_CHAPTER_CHARS = 200_000;
+const MAX_UPLOAD_CHAPTERS = 800;
+/** A hidden upload older than this was stopped half-way: it is cleaned up. */
+const STALE_UPLOAD_MS = 60 * 60 * 1000;
+
+/** Checks chapters sent by the browser. Returns clean drafts or an error message. */
+function cleanChapters(input: unknown): ChapterDraft[] | string {
+  if (!Array.isArray(input) || input.length === 0 || input.length > 100) return BAD_UPLOAD;
+  const list: ChapterDraft[] = [];
+  for (const c of input as { title?: unknown; content?: unknown }[]) {
+    if (typeof c?.title !== "string" || typeof c?.content !== "string") return BAD_UPLOAD;
+    if (c.content.length > MAX_CHAPTER_CHARS) return "A chapter in this file is too long.";
+    const content = c.content.trim();
+    list.push({ title: c.title.trim().slice(0, 300) || "Part", content, wordCount: countWords(content) });
   }
+  return list;
+}
 
-  const removeFile = () => supabase.storage.from("books").remove([path]);
+export async function startUpload(input: {
+  title: string;
+  author: string | null;
+  chapterCount: number;
+  /** Text from the middle of the book, to measure the level (max 20,000 characters). */
+  levelSample: string;
+}): Promise<ActionResult<{ bookId: string }>> {
+  const title = String(input?.title ?? "").trim().slice(0, 300) || "My book";
+  const author = typeof input?.author === "string" ? input.author.trim().slice(0, 200) || null : null;
+  const count = Number(input?.chapterCount);
+  if (!Number.isInteger(count) || count < 1 || count > MAX_UPLOAD_CHAPTERS) return { ok: false, error: BAD_UPLOAD };
   try {
-    const { data: blob, error: downloadError } = await supabase.storage.from("books").download(path);
-    if (downloadError || !blob) return { ok: false, error: "We could not find the uploaded file. Please upload it again." };
+    const db = await userDb();
+    if (!db) return { ok: false, error: LOGIN_AGAIN };
+    // Clean up my uploads that stopped half-way (closed tab, lost internet).
+    const stale = await db.books
+      .find({ upload_pending: true, created_at: { $lt: new Date(Date.now() - STALE_UPLOAD_MS) } }, { projection: { _id: 1 } })
+      .toArray();
+    for (const b of stale) await deleteBookData(db, b._id as unknown as string);
 
-    const book = await parseBookFile(new Uint8Array(await blob.arrayBuffer()), fileName);
-    const bookId = await saveBookWithChapters(
-      supabase,
-      {
-        title: book.title,
-        author: book.author,
-        cover_url: null,
-        source: "upload",
-        level: levelFromChapters(book.chapters),
-        genre: null,
-        is_public_domain: false,
-        file_path: path,
-      },
-      book.chapters,
-    );
-    return { ok: true, bookId, title: book.title, chapters: book.chapters.length };
+    const bookId = await db.books.insertOne({
+      title,
+      author,
+      cover_url: null,
+      source: "upload",
+      level: levelFromChapters([{ content: String(input.levelSample ?? "").slice(0, 20_000) }]),
+      genre: null,
+      is_public_domain: false,
+      word_count: 0,
+      chapter_count: count,
+      upload_pending: true,
+    });
+    return { ok: true, bookId };
   } catch (err) {
-    await removeFile();
-    if (err instanceof ParseError) return { ok: false, error: err.message };
-    console.error(`processUpload(${fileName}) failed:`, err);
-    return { ok: false, error: "Sorry, we could not read this file. Please try again." };
+    return dbFail("startUpload", err, "Sorry, we could not save this book. Please try again.");
   }
 }
+
+export async function addUploadChapters(bookId: string, firstNumber: number, chapters: unknown): Promise<ActionResult> {
+  if (!isUuid(bookId) || !Number.isInteger(firstNumber) || firstNumber < 1) return { ok: false, error: BAD_UPLOAD };
+  const clean = cleanChapters(chapters);
+  if (typeof clean === "string") return { ok: false, error: clean };
+  try {
+    const db = await userDb();
+    if (!db) return { ok: false, error: LOGIN_AGAIN };
+    const book = await db.books.findOne({ _id: bookId, upload_pending: true }, { projection: { chapter_count: 1 } });
+    if (!book) return { ok: false, error: "This upload was not found. Please upload the file again." };
+    if (firstNumber + clean.length - 1 > book.chapter_count) return { ok: false, error: BAD_UPLOAD };
+    // Sending the same part again (a retry) replaces it.
+    await db.chapters.deleteMany({ book_id: bookId, number: { $gte: firstNumber, $lt: firstNumber + clean.length } });
+    await db.chapters.insertMany(chapterDocs(bookId, clean, firstNumber));
+    return { ok: true };
+  } catch (err) {
+    return dbFail("addUploadChapters", err, "Sorry, we could not save this book. Please try again.");
+  }
+}
+
+export async function finishUpload(bookId: string): Promise<ActionResult<{ bookId: string; title: string; chapters: number }>> {
+  if (!isUuid(bookId)) return { ok: false, error: BAD_UPLOAD };
+  try {
+    const db = await userDb();
+    if (!db) return { ok: false, error: LOGIN_AGAIN };
+    const book = await db.books.findOne({ _id: bookId, upload_pending: true }, { projection: { title: 1, chapter_count: 1 } });
+    if (!book) return { ok: false, error: "This upload was not found. Please upload the file again." };
+    const [stats] = await db.chapters
+      .aggregate([{ $match: { book_id: bookId } }, { $group: { _id: null, n: { $sum: 1 }, words: { $sum: "$word_count" } } }])
+      .toArray();
+    if (!stats || stats.n !== book.chapter_count) {
+      return { ok: false, error: "Some parts of the book did not arrive. Please upload it again." };
+    }
+    if (stats.words < 50) {
+      await deleteBookData(db, bookId);
+      return { ok: false, error: "We could not find enough text in this file." };
+    }
+    await db.books.updateOne({ _id: bookId }, { $set: { word_count: stats.words }, $unset: { upload_pending: "" } });
+    await addProgressRow(db, bookId);
+    return { ok: true, bookId, title: book.title, chapters: stats.n };
+  } catch (err) {
+    return dbFail("finishUpload", err, "Sorry, we could not save this book. Please try again.");
+  }
+}
+
+/** Stops an upload half-way and removes what was saved. */
+export async function cancelUpload(bookId: string): Promise<ActionResult> {
+  if (!isUuid(bookId)) return { ok: false, error: BAD_UPLOAD };
+  try {
+    const db = await userDb();
+    if (!db) return { ok: false, error: LOGIN_AGAIN };
+    const book = await db.books.findOne({ _id: bookId, upload_pending: true }, { projection: { _id: 1 } });
+    if (book) await deleteBookData(db, bookId);
+    return { ok: true };
+  } catch (err) {
+    return dbFail("cancelUpload", err, "Could not stop the upload.");
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Status, remove, search
+// ---------------------------------------------------------------------------
 
 /** Moves a book to "Want to read", "Reading now" or "Finished". */
 export async function setBookStatus(bookId: string, status: ReadingStatus): Promise<ActionResult> {
   if (!isUuid(bookId) || !["want", "reading", "finished"].includes(status)) {
     return { ok: false, error: "Something is wrong with this book." };
   }
-  const supabase = await createClient();
-  const userId = await currentUserId(supabase);
-  if (!userId) return { ok: false, error: LOGIN_AGAIN };
-
-  const { error } = await supabase
-    .from("reading_progress")
-    .upsert(
-      { user_id: userId, book_id: bookId, status, ...(status === "finished" ? { percent: 100 } : {}) },
-      { onConflict: "user_id,book_id" },
+  try {
+    const db = await userDb();
+    if (!db) return { ok: false, error: LOGIN_AGAIN };
+    if (!(await db.books.countDocuments({ _id: bookId }))) return { ok: false, error: "Something is wrong with this book." };
+    const finished = status === "finished";
+    await db.reading_progress.updateOne(
+      { book_id: bookId },
+      {
+        $set: { status, updated_at: new Date(), ...(finished ? { percent: 100 } : {}) },
+        $setOnInsert: { chapter_id: null, position: 0, minutes: 0, ...(finished ? {} : { percent: 0 }) },
+      },
+      { upsert: true },
     );
-  if (error) {
-    console.error("setBookStatus failed:", error);
-    return { ok: false, error: "Sorry, we could not save that. Please try again." };
+    return { ok: true };
+  } catch (err) {
+    return dbFail("setBookStatus", err, "Sorry, we could not save that. Please try again.");
   }
-  return { ok: true };
 }
 
 /** Deletes a book and its chapters and progress. */
 export async function removeBook(bookId: string): Promise<ActionResult> {
   if (!isUuid(bookId)) return { ok: false, error: "Something is wrong with this book." };
-  const supabase = await createClient();
-  if (!(await currentUserId(supabase))) return { ok: false, error: LOGIN_AGAIN };
-
-  // My uploaded file (if this book was an upload).
-  const { data: bookRow } = await supabase.from("books").select("file_path").eq("id", bookId).maybeSingle();
-  if (bookRow?.file_path) {
-    const { error: fileError } = await supabase.storage.from("books").remove([bookRow.file_path]);
-    if (fileError) console.error("removeBook: file cleanup failed:", fileError.message);
+  try {
+    const db = await userDb();
+    if (!db) return { ok: false, error: LOGIN_AGAIN };
+    await deleteBookData(db, bookId);
+    return { ok: true };
+  } catch (err) {
+    return dbFail("removeBook", err, "Sorry, we could not remove this book. Please try again.");
   }
-
-  // Delete the book's "Listen" audio files first (the database rows go with the book).
-  const { data: audio } = await supabase
-    .from("audio_cache")
-    .select("file_path, chapters!inner(book_id)")
-    .eq("chapters.book_id", bookId)
-    .limit(10000);
-  const paths = (audio ?? []).map((a) => a.file_path as string);
-  for (let i = 0; i < paths.length; i += 1000) {
-    const { error: storageError } = await supabase.storage.from("audio").remove(paths.slice(i, i + 1000));
-    if (storageError) console.error("removeBook: audio cleanup failed:", storageError.message);
-  }
-
-  const { error } = await supabase.from("books").delete().eq("id", bookId);
-  if (error) {
-    console.error("removeBook failed:", error);
-    return { ok: false, error: "Sorry, we could not remove this book. Please try again." };
-  }
-  return { ok: true };
 }
 
 /** Finds books whose text contains the words (full-text search on chapters). Returns book ids. */
 export async function searchInsideBooks(query: string): Promise<string[]> {
   const q = query.trim().slice(0, 100);
   if (q.length < 3) return [];
-  const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("chapters")
-    .select("book_id")
-    .textSearch("search", q, { type: "websearch", config: "english" })
-    .limit(1000);
-  if (error) {
-    console.error("searchInsideBooks failed:", error);
+  try {
+    const db = await userDb();
+    if (!db) return [];
+    // $text understands "quoted phrases" and -minus words, like the old web search.
+    const rows = await db.chapters.find({ $text: { $search: q } }, { projection: { _id: 0, book_id: 1 }, limit: 1000 }).toArray();
+    const ids = [...new Set(rows.map((r) => r.book_id as string))];
+    if (ids.length === 0) return [];
+    const ready = await db.books.find({ _id: { $in: ids }, ...READY_BOOK }, { projection: { _id: 1 } }).toArray();
+    const ok = new Set(ready.map((b) => b._id as unknown as string));
+    return ids.filter((id) => ok.has(id));
+  } catch (err) {
+    logDbError("searchInsideBooks", err);
     return [];
   }
-  return [...new Set((data ?? []).map((r) => r.book_id as string))];
 }

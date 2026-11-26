@@ -37,7 +37,12 @@ const ERRORS: Record<string, string> = {
   "audio-capture": "We could not use your microphone. Is it connected?",
 };
 
-export function useSpeechRecognition(onDone: (finalText: string) => void) {
+/**
+ * `continuous: true` (default): listen until I tap Stop.
+ * `continuous: false`: stop by itself when I pause (hands-free voice chat).
+ */
+export function useSpeechRecognition(onDone: (finalText: string) => void, opts: { continuous?: boolean } = {}) {
+  const continuous = opts.continuous ?? true;
   const supported = useSyncExternalStore(noop, () => getCtor() !== null, () => false);
   const [listening, setListening] = useState(false);
   const [transcript, setTranscript] = useState("");
@@ -57,7 +62,7 @@ export function useSpeechRecognition(onDone: (finalText: string) => void) {
     finalRef.current = "";
     const rec = new Ctor();
     rec.lang = "en-US";
-    rec.continuous = true; // keep listening until I tap Stop
+    rec.continuous = continuous; // true: keep listening until I tap Stop
     rec.interimResults = true; // show words while I speak
     rec.onresult = (e) => {
       let interim = "";
@@ -81,7 +86,7 @@ export function useSpeechRecognition(onDone: (finalText: string) => void) {
     rec.start();
     setListening(true);
     return true;
-  }, []);
+  }, [continuous]);
 
   /** Stops listening; the final words are sent to `onDone`. */
   const stop = useCallback(() => recRef.current?.stop(), []);

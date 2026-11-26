@@ -6,7 +6,10 @@ import { isUuid } from "@/lib/books/queries";
 import { MISTAKE_TYPES, saveMistakes } from "@/lib/mistakes";
 import { getProfile } from "@/lib/profile";
 import { TALK_OPENING, TALK_SUMMARY, talkPartner } from "@/lib/prompts";
-import { createClient } from "@/lib/supabase/server";
+import type { Document } from "mongodb";
+import { logDbError } from "@/lib/db/mongo";
+import { out } from "@/lib/db/scoped";
+import { actionDb } from "@/lib/session";
 import {
   describeSetup,
   MAX_TALK_MESSAGES,
@@ -80,13 +83,14 @@ function history(messages: TalkMessage[]): AiMessage[] {
 
 async function loadConversation(id: string) {
   if (!isUuid(id)) return null;
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("conversations")
-    .select("id, kind, topic, title, messages, ended")
-    .eq("id", id)
-    .maybeSingle();
-  return data ? { supabase, conv: data as { id: string; kind: "topic" | "roleplay"; topic: string; title: string; messages: TalkMessage[]; ended: boolean } } : null;
+  const db = await actionDb();
+  if (typeof db === "string") return null;
+  const doc = await db.conversations
+    .findOne({ _id: id }, { projection: { kind: 1, topic: 1, title: 1, messages: 1, ended: 1 } })
+    .catch((err) => (logDbError("loadConversation", err), null));
+  return doc
+    ? { db, conv: out<{ id: string; kind: "topic" | "roleplay"; topic: string; title: string; messages: TalkMessage[]; ended: boolean }>(doc) }
+    : null;
 }
 
 /** Starts a chat: Alex says hello. Returns the new conversation id. */
@@ -94,9 +98,8 @@ export async function startTalk(setup: TalkSetup): Promise<{ ok: true; id: strin
   const about = describeSetup(setup);
   if (!about || (setup.kind !== "topic" && setup.kind !== "roleplay")) return { ok: false, error: "Please choose a topic." };
 
-  const supabase = await createClient();
-  const { data: auth } = await supabase.auth.getClaims();
-  if (!auth?.claims) return { ok: false, error: "Please log in again." };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false, error: db };
   const profile = await getProfile();
 
   const opening = await aiAction(() =>
@@ -116,16 +119,21 @@ export async function startTalk(setup: TalkSetup): Promise<{ ok: true; id: strin
     suggestions: cleanSuggestions(opening.data.suggestions),
     at: new Date().toISOString(),
   };
-  const { data, error } = await supabase
-    .from("conversations")
-    .insert({ kind: setup.kind, topic: setup.topic.slice(0, 120), title: about.title.slice(0, 120), messages: [first] })
-    .select("id")
-    .single();
-  if (error) {
-    console.error("startTalk failed:", error.message);
+  try {
+    const id = await db.conversations.insertOne({
+      kind: setup.kind,
+      topic: setup.topic.slice(0, 120),
+      title: about.title.slice(0, 120),
+      messages: [first],
+      summary: null,
+      ended: false,
+      updated_at: new Date(),
+    });
+    return { ok: true, id };
+  } catch (err) {
+    logDbError("startTalk", err);
     return { ok: false, error: "Could not start the chat. Please try again." };
   }
-  return { ok: true, id: data.id };
 }
 
 /** I send a message: Alex replies, and my message gets a "better way to say" correction. */
@@ -140,7 +148,7 @@ export async function sendTalkMessage(
 
   const loaded = await loadConversation(conversationId);
   if (!loaded) return { ok: false, error: "This chat was not found." };
-  const { supabase, conv } = loaded;
+  const { db, conv } = loaded;
   if (conv.ended) return { ok: false, error: "This chat has ended. Please start a new one." };
   if (conv.messages.length >= MAX_TALK_MESSAGES) {
     return { ok: false, error: "This chat is very long now. Please end it and start a new one." };
@@ -169,16 +177,14 @@ export async function sendTalkMessage(
   const user: TalkMessage = { role: "user", text: t, correction, voice, at: now };
   const reply: TalkMessage = { role: "assistant", text: answer.data.reply.trim(), suggestions: cleanSuggestions(answer.data.suggestions), at: now };
 
-  const { error } = await supabase
-    .from("conversations")
-    .update({ messages: [...conv.messages, user, reply] })
-    .eq("id", conv.id);
-  if (error) {
-    console.error("sendTalkMessage save failed:", error.message);
+  try {
+    await db.conversations.updateOne({ _id: conv.id }, { $push: { messages: { $each: [user, reply] } } as Document, $set: { updated_at: new Date() } });
+  } catch (err) {
+    logDbError("sendTalkMessage", err);
     return { ok: false, error: "Could not save the message. Please try again." };
   }
   // Mistakes go to my notebook straight away (so nothing is lost if I never press "End").
-  if (correction.mistakes.length) await saveMistakes(supabase, correction.mistakes, "talk");
+  if (correction.mistakes.length) await saveMistakes(correction.mistakes, "talk", db);
   // replyIndex = position of Alex's reply in the saved chat (used to read it aloud).
   return { ok: true, user, reply, replyIndex: conv.messages.length + 1 };
 }
@@ -210,9 +216,9 @@ const SUMMARY_SCHEMA = {
 export async function endTalk(conversationId: string): Promise<{ ok: true; summary: TalkSummary } | Fail> {
   const loaded = await loadConversation(conversationId);
   if (!loaded) return { ok: false, error: "This chat was not found." };
-  const { supabase, conv } = loaded;
+  const { db, conv } = loaded;
   if (!conv.messages.some((m) => m.role === "user")) {
-    await supabase.from("conversations").delete().eq("id", conv.id); // nothing said: no need to keep it
+    await db.conversations.deleteOne({ _id: conv.id }).catch(() => {}); // nothing said: no need to keep it
     return { ok: false, error: "You did not say anything yet, so there is nothing to sum up." };
   }
 
@@ -241,10 +247,14 @@ export async function endTalk(conversationId: string): Promise<{ ok: true; summa
     phrases: answer.data.phrases.slice(0, 5),
   };
 
-  await supabase.from("conversations").update({ summary, ended: true }).eq("id", conv.id);
+  await db.conversations
+    .updateOne({ _id: conv.id }, { $set: { summary, ended: true, updated_at: new Date() } })
+    .catch((err) => logDbError("endTalk", err));
   // Phrases → my phrase list (duplicates are skipped by the unique index).
   for (const p of summary.phrases) {
-    await supabase.from("saved_phrases").insert({ situation: conv.title, phrase: p.phrase.slice(0, 300), usage_note: p.meaning.slice(0, 300) });
+    await db.saved_phrases
+      .insertOne({ situation: conv.title, phrase: p.phrase.slice(0, 300), usage_note: p.meaning.slice(0, 300) })
+      .catch(() => {});
   }
   return { ok: true, summary };
 }

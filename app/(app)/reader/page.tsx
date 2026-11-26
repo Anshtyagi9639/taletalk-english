@@ -3,6 +3,7 @@ import Link from "next/link";
 import { Suspense } from "react";
 import { PageHeader } from "@/components/layout/page-header";
 import { BookCover } from "@/components/library/book-cover";
+import { ReaderTabs } from "@/components/reader/reader-tabs";
 import { buttonVariants } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { getContinueReading } from "@/lib/reader/queries";
@@ -13,6 +14,7 @@ export const metadata = { title: "Reader" };
 export default function ReaderPage() {
   return (
     <>
+      <ReaderTabs active="books" />
       <PageHeader icon={BookOpen} tone="blue" title="Reader" description="Pick up where you stopped." />
       <Suspense fallback={<div className="h-40 animate-pulse rounded-xl bg-muted" />}>
         <ContinueList />

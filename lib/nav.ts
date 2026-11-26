@@ -2,6 +2,7 @@ import {
   BookOpen,
   Briefcase,
   Ellipsis,
+  HeartHandshake,
   Library,
   MessageCircle,
   Mic,
@@ -20,12 +21,13 @@ export type NavItem = {
   hint: string;
 };
 
-/** The 9 main menu items, in the order from CLAUDE.md. */
+/** The main menu items, in the order from CLAUDE.md (+ Talk to a Friend after Talk). */
 export const NAV_ITEMS: NavItem[] = [
   { href: "/", label: "Today", icon: Sun, hint: "Your plan for today" },
   { href: "/library", label: "Library", icon: Library, hint: "All your stories and books" },
   { href: "/reader", label: "Reader", icon: BookOpen, hint: "Read and listen" },
   { href: "/talk", label: "Talk", icon: MessageCircle, hint: "Chat in English with Alex" },
+  { href: "/friend", label: "Friend", icon: HeartHandshake, hint: "Talk to a Friend: relaxed chats, real-life situations" },
   { href: "/practice", label: "Practice", icon: PenLine, hint: "Grammar, words and phrases" },
   { href: "/speak", label: "Speak", icon: Mic, hint: "Practice your pronunciation" },
   { href: "/interview", label: "Interview", icon: Briefcase, hint: "Get ready for job interviews" },

@@ -1,6 +1,8 @@
 import "server-only";
 import OpenAI from "openai";
-import { createClient } from "@/lib/supabase/server";
+import { DB_DOWN, isDbDown, logDbError } from "@/lib/db/mongo";
+import type { UserDb } from "@/lib/db/scoped";
+import { userDb } from "@/lib/session";
 import { GRAMMAR_CHECK, systemPrompt } from "@/lib/prompts";
 
 /**
@@ -87,38 +89,47 @@ const groqSttModel = () => process.env.GROQ_STT_MODEL?.trim() || "whisper-large-
 // Login, rate limit and usage
 // ---------------------------------------------------------------------------
 
-type Ctx = { supabase: Awaited<ReturnType<typeof createClient>>; userId: string };
+type Ctx = { db: UserDb; userId: string };
 
 async function guard(): Promise<Ctx> {
-  const supabase = await createClient();
-  const { data } = await supabase.auth.getClaims();
-  const userId = data?.claims?.sub as string | undefined;
-  if (!userId) throw new AiError("Please log in again.");
+  let db: UserDb | null;
+  try {
+    db = await userDb();
+  } catch (err) {
+    if (isDbDown(err)) throw new AiError(DB_DOWN, { cause: err });
+    throw err;
+  }
+  if (!db) throw new AiError("Please log in again.");
 
-  const since = (ms: number) => new Date(Date.now() - ms).toISOString();
-  const count = async (fromIso: string) => {
-    const { count: n } = await supabase.from("ai_usage").select("id", { count: "exact", head: true }).gte("created_at", fromIso);
-    return n ?? 0;
-  };
-  const [lastMinute, lastDay] = await Promise.all([count(since(60_000)), count(since(86_400_000))]);
+  const since = (ms: number) => new Date(Date.now() - ms);
+  const count = (from: Date) => db.ai_usage.countDocuments({ created_at: { $gte: from } });
+  let lastMinute: number, lastDay: number;
+  try {
+    [lastMinute, lastDay] = await Promise.all([count(since(60_000)), count(since(86_400_000))]);
+  } catch (err) {
+    logDbError("ai guard", err);
+    throw new AiError(DB_DOWN, { cause: err });
+  }
   if (lastMinute >= LIMITS.perMinute) throw new AiError("You are going very fast! Please wait one minute.");
   if (lastDay >= LIMITS.perDay) throw new AiError(DAILY_LIMIT);
-  return { supabase, userId };
+  return { db, userId: db.userId };
 }
 
 type Usage = { inputTokens?: number; outputTokens?: number; audioSeconds?: number };
 
 async function logUsage(ctx: Ctx, feature: string, model: string, u: Usage) {
-  const { error } = await ctx.supabase.from("ai_usage").insert({
-    user_id: ctx.userId,
-    feature,
-    model,
-    input_tokens: u.inputTokens ?? 0,
-    output_tokens: u.outputTokens ?? 0,
-    audio_seconds: u.audioSeconds ?? 0,
-    cost_usd: 0, // not tracked here: see platform.openai.com → Usage for the real OpenAI cost
-  });
-  if (error) console.error("ai_usage insert failed:", error.message); // never fail the request because of the log
+  try {
+    await ctx.db.ai_usage.insertOne({
+      feature,
+      model,
+      input_tokens: u.inputTokens ?? 0,
+      output_tokens: u.outputTokens ?? 0,
+      audio_seconds: u.audioSeconds ?? 0,
+      cost_usd: 0, // not tracked here: see platform.openai.com → Usage for the real OpenAI cost
+    });
+  } catch (err) {
+    logDbError("ai_usage insert", err); // never fail the request because of the log
+  }
 }
 
 /** Turns any error into a simple message. */
@@ -323,6 +334,8 @@ export type ChatOptions = {
   schema?: JsonSchema;
   /** Rough upper limit for the answer length (tokens). */
   maxTokens?: number;
+  /** true: `task` is a whole persona (e.g. the friend), so the teacher STYLE is not added. */
+  persona?: boolean;
 };
 
 export async function chat(opts: ChatOptions & { schema?: undefined }): Promise<string>;
@@ -331,7 +344,7 @@ export async function chat<T>(opts: ChatOptions): Promise<T | string> {
   const ctx = await guard();
   try {
     const answer = await complete({
-      system: systemPrompt(opts.task, opts.hindi),
+      system: systemPrompt(opts.task, opts.hindi, !opts.persona),
       messages: typeof opts.input === "string" ? [{ role: "user", content: opts.input }] : opts.input,
       schema: opts.schema,
       maxTokens: opts.maxTokens ?? 1500,

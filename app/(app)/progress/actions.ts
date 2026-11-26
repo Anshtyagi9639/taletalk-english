@@ -3,32 +3,47 @@
 import { isUuid } from "@/lib/books/queries";
 import { addDays } from "@/lib/dates";
 import { nextInterval } from "@/lib/srs";
-import { createClient } from "@/lib/supabase/server";
+import { logDbError } from "@/lib/db/mongo";
+import { userDb } from "@/lib/session";
 
 /** A flashcard answer: schedule the next review. `localDate` = today on my device. */
 export async function reviewWord(id: string, knew: boolean, localDate: string) {
   if (!isUuid(id) || !/^\d{4}-\d{2}-\d{2}$/.test(localDate)) return { ok: false as const };
-  const supabase = await createClient();
-  const { data } = await supabase.from("saved_words").select("interval_days, review_count").eq("id", id).maybeSingle();
-  if (!data) return { ok: false as const };
-  const interval = nextInterval(data.interval_days, knew);
-  const { error } = await supabase
-    .from("saved_words")
-    .update({ interval_days: interval, next_review_date: addDays(localDate, interval), review_count: data.review_count + 1 })
-    .eq("id", id);
-  return { ok: !error, interval };
+  try {
+    const db = await userDb();
+    if (!db) return { ok: false as const };
+    const data = await db.saved_words.findOne({ _id: id }, { projection: { interval_days: 1 } });
+    if (!data) return { ok: false as const };
+    const interval = nextInterval(data.interval_days, knew);
+    await db.saved_words.updateOne(
+      { _id: id },
+      { $set: { interval_days: interval, next_review_date: addDays(localDate, interval) }, $inc: { review_count: 1 } },
+    );
+    return { ok: true as const, interval };
+  } catch (err) {
+    logDbError("reviewWord", err);
+    return { ok: false as const };
+  }
 }
 
 export async function deleteWord(id: string) {
   if (!isUuid(id)) return { ok: false as const };
-  const supabase = await createClient();
-  const { error } = await supabase.from("saved_words").delete().eq("id", id);
-  return { ok: !error };
+  return deleteMine("saved_words", id);
 }
 
 export async function deleteMistake(id: string) {
   if (!isUuid(id)) return { ok: false as const };
-  const supabase = await createClient();
-  const { error } = await supabase.from("mistakes").delete().eq("id", id);
-  return { ok: !error };
+  return deleteMine("mistakes", id);
+}
+
+async function deleteMine(collection: "saved_words" | "mistakes", id: string) {
+  try {
+    const db = await userDb();
+    if (!db) return { ok: false as const };
+    const res = await db[collection].deleteOne({ _id: id });
+    return { ok: res.deletedCount === 1 };
+  } catch (err) {
+    logDbError(`delete ${collection}`, err);
+    return { ok: false as const };
+  }
 }

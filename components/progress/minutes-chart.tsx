@@ -8,8 +8,9 @@ const COLORS: Record<string, string> = {
   practice: "bg-chart-3",
   speak: "bg-chart-4",
   interview: "bg-chart-5",
+  friend: "bg-rose-400",
 };
-const ORDER = ["reading", "talk", "practice", "speak", "interview"];
+const ORDER = ["reading", "talk", "practice", "speak", "interview", "friend"];
 
 /** Minutes per day for the last 30 days (stacked bars). Plain HTML, no chart library. */
 export function MinutesChart({ days }: { days: DayMinutes[] }) {

@@ -3,22 +3,23 @@
 import { LEVELS, type Level } from "@/lib/books/types";
 import { PLACEMENT_QUESTIONS } from "@/lib/placement/questions";
 import { scorePlacement } from "@/lib/placement/score";
-import { createClient } from "@/lib/supabase/server";
+import { logDbError } from "@/lib/db/mongo";
+import { updateProfile } from "@/lib/profile";
+import { userDb } from "@/lib/session";
 import { INTERESTS } from "@/lib/topics";
 
 type Saved = { ok: true; level: Level; right: number; total: number } | { ok: false; error: string };
 
 async function saveProfile(patch: Record<string, unknown>) {
-  const supabase = await createClient();
-  const { data } = await supabase.auth.getClaims();
-  const userId = data?.claims?.sub as string | undefined;
-  if (!userId) return "Please log in again.";
-  const { error } = await supabase.from("profiles").upsert({ user_id: userId, ...patch }, { onConflict: "user_id" });
-  if (error) {
-    console.error("placement save failed:", error.message);
+  try {
+    const db = await userDb();
+    if (!db) return "Please log in again.";
+    await updateProfile(db, patch);
+    return null;
+  } catch (err) {
+    logDbError("placement save", err);
     return "Could not save. Please try again.";
   }
-  return null;
 }
 
 function cleanInterests(ids: string[]) {

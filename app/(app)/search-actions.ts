@@ -1,6 +1,9 @@
 "use server";
 
-import { createClient } from "@/lib/supabase/server";
+import { READY_BOOK } from "@/lib/books/queries";
+import { logDbError } from "@/lib/db/mongo";
+import { outAll } from "@/lib/db/scoped";
+import { userDb } from "@/lib/session";
 
 export type SearchResults = {
   books: { id: string; title: string; author: string | null; level: string | null }[];
@@ -10,28 +13,33 @@ export type SearchResults = {
 
 const EMPTY: SearchResults = { books: [], words: [], phrases: [] };
 
-/** Global search: my books (title/author), saved words and saved phrases. RLS keeps it to my own rows. */
+/** "a.b" → a regex that matches the text literally (no special characters), any case. */
+function contains(text: string) {
+  return { $regex: text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
+}
+
+/** Global search: my books (title/author), saved words and saved phrases (my own documents only). */
 export async function searchEverything(query: string): Promise<SearchResults> {
-  const q = query.trim().slice(0, 60);
+  const q = query.trim().slice(0, 60).replace(/\s+/g, " ");
   if (q.length < 2) return EMPTY;
-  // Drop the characters that mean something in a LIKE pattern or a PostgREST filter.
-  const clean = q.replace(/[\\%_,()"*:.]/g, " ").replace(/\s+/g, " ").trim();
-  if (clean.length < 2) return EMPTY;
-  const like = `"%${clean}%"`;
-
-  const supabase = await createClient();
-  const { data: claims } = await supabase.auth.getClaims();
-  if (!claims?.claims?.sub) return EMPTY;
-
-  const [books, words, phrases] = await Promise.all([
-    supabase.from("books").select("id, title, author, level").or(`title.ilike.${like},author.ilike.${like}`).order("title").limit(6),
-    supabase.from("saved_words").select("id, word, meaning").or(`word.ilike.${like},meaning.ilike.${like}`).order("word").limit(6),
-    supabase.from("saved_phrases").select("id, phrase, situation").or(`phrase.ilike.${like},situation.ilike.${like}`).limit(6),
-  ]);
-
-  return {
-    books: books.data ?? [],
-    words: words.data ?? [],
-    phrases: phrases.data ?? [],
-  };
+  try {
+    const db = await userDb();
+    if (!db) return EMPTY;
+    const like = contains(q);
+    const [books, words, phrases] = await Promise.all([
+      db.books
+        .find({ ...READY_BOOK, $or: [{ title: like }, { author: like }] }, { projection: { title: 1, author: 1, level: 1 }, sort: { title: 1 }, limit: 6 })
+        .toArray(),
+      db.saved_words.find({ $or: [{ word: like }, { meaning: like }] }, { projection: { word: 1, meaning: 1 }, sort: { word: 1 }, limit: 6 }).toArray(),
+      db.saved_phrases.find({ $or: [{ phrase: like }, { situation: like }] }, { projection: { phrase: 1, situation: 1 }, limit: 6 }).toArray(),
+    ]);
+    return {
+      books: outAll<SearchResults["books"][number]>(books).map((b) => ({ ...b, author: b.author ?? null, level: b.level ?? null })),
+      words: outAll(words),
+      phrases: outAll(phrases),
+    };
+  } catch (err) {
+    logDbError("searchEverything", err);
+    return EMPTY;
+  }
 }

@@ -1,6 +1,6 @@
 import { BookOpen, Headphones, MessageCircle, Mic, Sparkles } from "lucide-react";
 import { Logo } from "@/components/layout/logo";
-import { getSupabaseEnv } from "@/lib/supabase/env";
+import { authConfigured } from "@/lib/auth";
 import { LoginForm } from "./login-form";
 
 export const metadata = { title: "Log in" };
@@ -14,7 +14,7 @@ const FEATURES = [
 
 /** Login page: brand panel (laptop) + login / create-account form. */
 export default function LoginPage() {
-  const ready = getSupabaseEnv() !== null;
+  const ready = authConfigured();
 
   return (
     <main className="grid min-h-dvh lg:grid-cols-2">
@@ -59,7 +59,7 @@ export default function LoginPage() {
               <LoginForm />
             ) : (
               <p role="alert" className="rounded-lg bg-muted p-3 text-base">
-                Setup needed: add your Supabase URL and key to the <code>.env.local</code> file, then restart the app.
+                Setup needed: add <code>MONGODB_URI</code>, <code>MONGODB_DB_NAME</code>, <code>BETTER_AUTH_SECRET</code> and <code>BETTER_AUTH_URL</code> to <code>.env.local</code> (or Vercel → Environment Variables), then restart the app.
               </p>
             )}
           </div>

@@ -3,7 +3,8 @@
 import { aiAction, chat } from "@/lib/ai";
 import { PHONETIC_HELP } from "@/lib/prompts";
 import { getContinueReading } from "@/lib/reader/queries";
-import { createClient } from "@/lib/supabase/server";
+import { logDbError } from "@/lib/db/mongo";
+import { actionDb } from "@/lib/session";
 import { isSpeakable, sentenceRanges } from "@/lib/text/sentences";
 
 export type StorySentence = { text: string; p: number; s: number };
@@ -18,15 +19,15 @@ export async function getStorySentences(): Promise<
   const current = (await getContinueReading(1))[0];
   if (!current) return { ok: false, error: "You are not reading a book right now. Start one in the Library, or use the other sentences." };
 
-  const supabase = await createClient();
-  const { data: progress } = await supabase
-    .from("reading_progress")
-    .select("chapter_id, position")
-    .eq("book_id", current.bookId)
-    .maybeSingle();
-  const { data: chapter } = progress?.chapter_id
-    ? await supabase.from("chapters").select("id, content").eq("id", progress.chapter_id).maybeSingle()
-    : { data: null };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false, error: db };
+  let progress, chapter;
+  try {
+    progress = await db.reading_progress.findOne({ book_id: current.bookId }, { projection: { chapter_id: 1, position: 1 } });
+    chapter = progress?.chapter_id ? await db.chapters.findOne({ _id: progress.chapter_id }, { projection: { content: 1 } }) : null;
+  } catch (err) {
+    logDbError("getStorySentences", err);
+  }
   if (!chapter) return { ok: false, error: "We could not find where you are in the book." };
 
   const paragraphs = (chapter.content as string).split("\n\n");
@@ -40,7 +41,7 @@ export async function getStorySentences(): Promise<
     });
   }
   if (out.length === 0) return { ok: false, error: "No good sentences found here. Try the everyday sentences." };
-  return { ok: true, bookTitle: current.title, chapterId: chapter.id, sentences: out };
+  return { ok: true, bookTitle: current.title, chapterId: chapter._id as unknown as string, sentences: out };
 }
 
 export type SoundTip = { word: string; sounds: string; tip: string };

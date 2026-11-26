@@ -5,7 +5,9 @@ import { countWords } from "@/lib/books/split";
 import { LEVELS, type Level } from "@/lib/books/types";
 import { STORY_WRITER } from "@/lib/prompts";
 import { cleanKeyWords, cleanQuestions, KEY_WORD_SCHEMA, QUESTION_SCHEMA, type KeyWord, type QuizQuestion } from "@/lib/quiz";
-import { createClient } from "@/lib/supabase/server";
+import { addProgressRow, deleteBookData } from "@/lib/books/save";
+import { logDbError } from "@/lib/db/mongo";
+import { actionDb } from "@/lib/session";
 import { STORY_TOPICS, type StoryTopic } from "@/lib/topics";
 
 /** Story length in minutes → about how many words (learners read ~150 words a minute). */
@@ -46,9 +48,8 @@ export async function createStory(input: {
   const words = LENGTHS[input.minutes];
   if (!LEVELS.includes(input.level) || !topic || !words) return { ok: false, error: "Please choose level, topic and length." };
 
-  const supabase = await createClient();
-  const { data: auth } = await supabase.auth.getClaims();
-  if (!auth?.claims) return { ok: false, error: "Please log in again." };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false, error: db };
 
   const result = await aiAction(async () => {
     const story = await chat<StoryAnswer>({
@@ -67,10 +68,11 @@ export async function createStory(input: {
   const content = story.paragraphs.join("\n\n");
   const wordCount = countWords(content);
 
-  const { data: book, error } = await supabase
-    .from("books")
-    .insert({
+  let bookId: string;
+  try {
+    bookId = await db.books.insertOne({
       title: story.title.slice(0, 200) || `${topic.label} story`,
+      cover_url: null,
       author: "TaleTalk AI",
       source: "ai",
       level: input.level,
@@ -79,28 +81,27 @@ export async function createStory(input: {
       summary: story.teaser.slice(0, 500),
       word_count: wordCount,
       chapter_count: 1,
-    })
-    .select("id")
-    .single();
-  if (error) {
-    console.error("createStory: book insert failed:", error.message);
+    });
+  } catch (err) {
+    logDbError("createStory: book insert", err);
     return { ok: false, error: "Could not save the story. Please try again." };
   }
 
-  const { error: chapterError } = await supabase.from("chapters").insert({
-    book_id: book.id,
-    number: 1,
-    title: story.title.slice(0, 200),
-    content,
-    word_count: wordCount,
-    questions: cleanQuestions(story.questions),
-    key_words: cleanKeyWords(story.key_words),
-  });
-  if (chapterError) {
-    console.error("createStory: chapter insert failed:", chapterError.message);
-    await supabase.from("books").delete().eq("id", book.id);
+  try {
+    await db.chapters.insertOne({
+      book_id: bookId,
+      number: 1,
+      title: story.title.slice(0, 200),
+      content,
+      word_count: wordCount,
+      questions: cleanQuestions(story.questions),
+      key_words: cleanKeyWords(story.key_words),
+    });
+    await addProgressRow(db, bookId);
+  } catch (err) {
+    logDbError("createStory: chapter insert", err);
+    await deleteBookData(db, bookId).catch(() => {});
     return { ok: false, error: "Could not save the story. Please try again." };
   }
-  await supabase.from("reading_progress").insert({ book_id: book.id, status: "want" });
-  return { ok: true, bookId: book.id };
+  return { ok: true, bookId };
 }

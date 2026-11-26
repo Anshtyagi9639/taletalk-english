@@ -7,7 +7,7 @@ Learn English with stories, speaking and daily practice. A personal app.
 
 ## What you need
 - **Node.js 22 or newer** (24 LTS is best). Check with `node -v`.
-- A free **Supabase** project (database, login, file storage).
+- A **MongoDB Atlas** cluster (database; the free M0 tier is enough) — login is built in (Better Auth, stored in MongoDB).
 - An **OpenAI API key** (main AI, paid per use) — platform.openai.com → **API keys**. API billing is separate
   from a ChatGPT subscription: add credit at platform.openai.com → **Billing**.
 - A free **Groq API key** (backup AI + speech-to-text) — console.groq.com → **API Keys** (no card needed).
@@ -28,40 +28,65 @@ npm run dev                  # open http://localhost:3000
 | `GROQ_API_KEY` | Groq key (free tier, server only) — used when OpenAI has no credit, is rate-limited or busy |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` (≈ 1,000 free requests a day) |
 | `GROQ_STT_MODEL` | `whisper-large-v3-turbo` (speech-to-text for Speak and Interview) |
-| `NEXT_PUBLIC_SUPABASE_URL` | Supabase → Project Settings → API Keys |
-| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Supabase "publishable" key |
-| `SUPABASE_SECRET_KEY` | Supabase "secret" key (server only; the app does not need it at run time) |
+| `MONGODB_URI` | Atlas → Connect → Drivers (a user with **readWrite on one database only**; server only) |
+| `MONGODB_DB_NAME` | The database name, e.g. `Taletalk` (collections + indexes are created by the app) |
+| `BETTER_AUTH_SECRET` | Long random secret for login cookies (see `.env.example`; a different one on Vercel) |
+| `BETTER_AUTH_URL` | **Required on Vercel**: your production link, e.g. `https://taletalk-english.vercel.app` (only listed hosts may use login) |
+| `BETTER_AUTH_HOSTS` | Optional: extra exact hosts for login (custom domain, one Preview link). No wildcards |
+| `BETTER_AUTH_VERCEL_PROJECT` / `BETTER_AUTH_VERCEL_TEAM` | Optional: trust this project's own Preview links (`<project>-<id>-<team>.vercel.app`) |
 
-### Database (run once, in order)
-Supabase → **SQL Editor** → New query → paste each file → **Run**:
+### Database
+Nothing to paste: on the first request the app creates its collections and indexes in MongoDB.
+Check it any time: `/api/health` answers `{"ok":true}` when the database is reachable.
+(The old `supabase/` SQL files are kept only as history and for the one-time data copy.)
 
-`supabase/migrations/0001_profiles.sql` → `0002_library.sql` → `0003_ai_words_reading.sql` →
-`0004_audio.sql` → `0005_book_uploads.sql` → `0006_book_info.sql` → `0007_stories_today.sql` →
-`0008_talk.sql` → `0009_interview.sql`
+### Watch & Read (Reader → Watch & Read)
+Paste a YouTube link, then paste the transcript or upload a TXT / VTT / SRT file. YouTube's official API gives captions
+only to the video's **owner**, so the app never loads other people's captions by itself (no scraping).
+Optional extras (see `.env.example`): `YOUTUBE_API_KEY` (title + caption/embedding checks) and
+`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` ("import my own captions" for videos on your channel).
 
-Every file is safe to run again. They also create the private Storage buckets `audio` and `books`.
+### Atlas security (do this once)
+- **Database Access**: a user for the app with the built-in role **readWrite** on your database only
+  (not "Atlas admin"), with a long random password.
+- **Network Access**: Vercel's free plan has no fixed IP address, so the app needs `0.0.0.0/0`
+  (this is also what MongoDB's own Vercel integration sets). The strong password, TLS (always on in
+  Atlas) and the readWrite-only user protect it. A fixed IP needs a paid plan (Vercel Pro Static IPs or a proxy).
+- The free M0 cluster **pauses after 30 days without use** (you get an email 7 days before). Using the app keeps it awake.
 
-### Login settings (Supabase → Authentication)
-- **Sign In / Providers → Email**: sign-ups ON (the login page has "Create an account"),
-  "Confirm email" OFF (the free email service sends only ~2 emails per hour).
-- **URL Configuration**: Site URL = your app link; Redirect URLs = `http://localhost:3000/auth/confirm`
-  and `https://<your-app>.vercel.app/auth/confirm`.
+### Old Supabase data (optional, one time)
+1. Sign up again in the app with the **same email** (passwords cannot be copied).
+2. Put `SUPABASE_URL` and `SUPABASE_SECRET_KEY` in `.env.local`.
+3. `node scripts/migrate-from-supabase.mjs` (dry run: only counts) → `--run` (copy; safe to repeat) →
+   if needed `--rollback` (removes only what it copied). Supabase itself is only read, never changed.
+
+### Tests
+Run against a **separate test database** (its name must end with `_test`; it is deleted afterwards):
+```bash
+npm run build
+MONGODB_DB_NAME=taletalk_test npx next start -p 3002
+MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-e2e.mjs      # login + database (AI=1 adds Talk)
+MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-friend.mjs   # Talk to a Friend (~10 small AI calls)
+MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-watch.mjs    # Watch & Read (~5 small AI calls)
+node scripts/test-watch-unit.mjs                                                       # Watch & Read helpers (no server)
+node scripts/test-auth-hosts-unit.mjs                                                  # login host allowlist (no server)
+# scripts/test-auth-hosts.mjs: real origin (CSRF) checks on a simulated Vercel server (see the file header)
+```
 
 ## Put it on the internet (Vercel) — step by step
 1. **Check your secrets first.** Open `.env.example`: it must have only fake values
-   (empty keys, `sb_publishable_...`). Real keys go only in `.env.local`, which git ignores.
+   (empty keys, `<user>:<password>` placeholders). Real keys go only in `.env.local`, which git ignores.
    Run `git status` and make sure `.env.local` is NOT in the list.
 2. **GitHub**: create a **private** repository and push the project
    (`git add .` → `git commit -m "TaleTalk"` → `git push`).
-3. **Supabase**: if you have not yet, run all the SQL files above (in order).
+3. **MongoDB Atlas**: readWrite user + Network Access as described above.
 4. **Vercel**: go to vercel.com → **Add New… → Project** → import your GitHub repository.
    Vercel finds Next.js by itself. (Node.js 22+ is set in `package.json`.)
 5. **Environment variables**: before you press Deploy, open **Environment Variables** and add every
    line from your `.env.local` (name + value). You can also add them later in
    Project → Settings → Environment Variables, then **Redeploy**.
 6. **Deploy** → after 1–2 minutes you get a link like `https://taletalk-yourname.vercel.app`.
-7. **Supabase → Authentication → URL Configuration**: set Site URL to that link and add
-   `https://taletalk-yourname.vercel.app/auth/confirm` to Redirect URLs.
+7. Open `https://<your-app>.vercel.app/api/health`: it must say `"ok":true`. Then create your account.
 8. **On your phone**: open the link and log in.
    - Android (Chrome): menu ⋮ → **Add to Home screen** / **Install app**.
    - iPhone (Safari): Share → **Add to Home Screen**.
@@ -69,7 +94,7 @@ Every file is safe to run again. They also create the private Storage buckets `a
 9. **Updates**: every `git push` to GitHub updates the app automatically.
 
 ## Costs
-- Supabase and Vercel: free plans are enough for one person.
+- MongoDB Atlas (M0) and Vercel: free plans are enough for one person.
 - AI: OpenAI first (paid per use — see platform.openai.com → Usage), Groq free tier as backup for text.
   The app limits each user to 20 AI requests a minute and 1,500 a day.
   See **Settings → AI usage** and **Settings → AI check**.

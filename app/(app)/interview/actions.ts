@@ -14,32 +14,32 @@ import {
 import { MISTAKE_TYPES, saveMistakes } from "@/lib/mistakes";
 import { getProfile } from "@/lib/profile";
 import { INTERVIEW_FEEDBACK, INTERVIEW_QUESTIONS, INTERVIEW_REPORT } from "@/lib/prompts";
-import { createClient } from "@/lib/supabase/server";
+import { logDbError } from "@/lib/db/mongo";
+import { out } from "@/lib/db/scoped";
+import { updateProfile } from "@/lib/profile";
+import { actionDb } from "@/lib/session";
 
 type Fail = { ok: false; error: string };
 const clamp = (n: number) => Math.min(10, Math.max(0, Math.round(Number(n) || 0)));
 
-async function userId(supabase: Awaited<ReturnType<typeof createClient>>) {
-  const { data } = await supabase.auth.getClaims();
-  return (data?.claims?.sub as string | undefined) ?? null;
-}
+const SAVE_FAILED = "Could not save. Please try again.";
 
 // ---------------------------------------------------------------------------
 // My interview profile
 // ---------------------------------------------------------------------------
 
 export async function saveInterviewProfile(input: { role: string; topics: string[]; experience: string }) {
-  const supabase = await createClient();
-  const uid = await userId(supabase);
-  if (!uid) return { ok: false as const, error: "Please log in again." };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false as const, error: db };
   const topics = input.topics.map((t) => t.trim().slice(0, 40)).filter(Boolean).slice(0, 12);
   const experience = (EXPERIENCE as readonly string[]).includes(input.experience) ? input.experience : null;
-  const { error } = await supabase.from("profiles").upsert(
-    { user_id: uid, interview_role: input.role.trim().slice(0, 80) || null, interview_topics: topics, experience_level: experience },
-    { onConflict: "user_id" },
-  );
-  if (error) return { ok: false as const, error: "Could not save. Please try again." };
-  return { ok: true as const };
+  try {
+    await updateProfile(db, { interview_role: input.role.trim().slice(0, 80) || null, interview_topics: topics, experience_level: experience });
+    return { ok: true as const };
+  } catch (err) {
+    logDbError("saveInterviewProfile", err);
+    return { ok: false as const, error: SAVE_FAILED };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -69,8 +69,8 @@ const QUESTIONS_SCHEMA = {
 export async function startInterview(mode: InterviewMode): Promise<{ ok: true; id: string } | Fail> {
   const info = MODES.find((m) => m.id === mode);
   if (!info) return { ok: false, error: "Please choose a type of interview." };
-  const supabase = await createClient();
-  if (!(await userId(supabase))) return { ok: false, error: "Please log in again." };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false, error: db };
   const profile = await getProfile();
   const { role, topics, experience } = profile.interview;
   if (mode !== "hr" && !role) return { ok: false, error: "Please add your job role first (at the top of this page)." };
@@ -100,13 +100,14 @@ export async function startInterview(mode: InterviewMode): Promise<{ ok: true; i
     .map((q) => ({ question: q.question.trim(), type: q.type, hint: q.hint }));
   if (questions.length === 0) return { ok: false, error: "No questions came back. Please try again." };
 
-  const { data, error } = await supabase
-    .from("interview_sessions")
-    .insert({ mode, role: role || null, questions })
-    .select("id")
-    .single();
-  if (error) return { ok: false, error: "Could not start the interview. Please try again." };
-  return { ok: true, id: data.id };
+  try {
+    const now = new Date();
+    const id = await db.interview_sessions.insertOne({ mode, role: role || null, questions, turns: [], report: null, ended: false, updated_at: now });
+    return { ok: true, id };
+  } catch (err) {
+    logDbError("startInterview", err);
+    return { ok: false, error: "Could not start the interview. Please try again." };
+  }
 }
 
 const FEEDBACK_SCHEMA = {
@@ -177,13 +178,12 @@ type Session = {
 
 async function loadSession(id: string) {
   if (!isUuid(id)) return null;
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("interview_sessions")
-    .select("id, mode, role, questions, turns, ended")
-    .eq("id", id)
-    .maybeSingle();
-  return data ? { supabase, session: data as Session } : null;
+  const db = await actionDb();
+  if (typeof db === "string") return null;
+  const doc = await db.interview_sessions
+    .findOne({ _id: id }, { projection: { mode: 1, role: 1, questions: 1, turns: 1, ended: 1 } })
+    .catch((err) => (logDbError("loadSession", err), null));
+  return doc ? { db, session: out<Session>(doc) } : null;
 }
 
 /** My answer to question `index` → feedback (content, grammar, confidence, better answer). */
@@ -199,7 +199,7 @@ export async function answerQuestion(
 
   const loaded = await loadSession(sessionId);
   if (!loaded) return { ok: false, error: "This interview was not found." };
-  const { supabase, session } = loaded;
+  const { db, session } = loaded;
   const q = session.questions[index];
   if (!q || session.ended) return { ok: false, error: "This question is not available." };
 
@@ -225,9 +225,13 @@ export async function answerQuestion(
 
   const turn: InterviewTurn = { index, answer: a, voice, feedback, at: new Date().toISOString() };
   const turns = [...session.turns.filter((t) => t.index !== index), turn].sort((x, y) => x.index - y.index);
-  const { error } = await supabase.from("interview_sessions").update({ turns }).eq("id", session.id);
-  if (error) return { ok: false, error: "Could not save your answer. Please try again." };
-  await saveMistakes(supabase, feedback.grammar.mistakes, "interview");
+  try {
+    await db.interview_sessions.updateOne({ _id: session.id }, { $set: { turns, updated_at: new Date() } });
+  } catch (err) {
+    logDbError("answerQuestion", err);
+    return { ok: false, error: "Could not save your answer. Please try again." };
+  }
+  await saveMistakes(feedback.grammar.mistakes, "interview", db);
   return { ok: true, turn };
 }
 
@@ -250,7 +254,7 @@ const REPORT_SCHEMA = {
 export async function endInterview(sessionId: string): Promise<{ ok: true; report: InterviewReport } | Fail> {
   const loaded = await loadSession(sessionId);
   if (!loaded) return { ok: false, error: "This interview was not found." };
-  const { supabase, session } = loaded;
+  const { db, session } = loaded;
   if (session.turns.length === 0) return { ok: false, error: "Answer at least one question first." };
 
   const res = await aiAction(() =>
@@ -272,7 +276,9 @@ export async function endInterview(sessionId: string): Promise<{ ok: true; repor
     strengths: res.data.strengths.slice(0, 3),
     improve: res.data.improve.slice(0, 3),
   };
-  await supabase.from("interview_sessions").update({ report, ended: true }).eq("id", session.id);
+  await db.interview_sessions
+    .updateOne({ _id: session.id }, { $set: { report, ended: true, updated_at: new Date() } })
+    .catch((err) => logDbError("endInterview", err));
   return { ok: true, report };
 }
 
@@ -290,28 +296,46 @@ export async function saveToAnswerBank(input: {
   const question = input.question.trim().slice(0, 500);
   const myAnswer = input.myAnswer.trim().slice(0, 4000);
   if (!question || !myAnswer) return { ok: false as const, error: "Nothing to save." };
-  const supabase = await createClient();
-  const { error } = await supabase.from("answer_bank").insert({
-    question,
-    category: input.category.slice(0, 30) || null,
-    my_answer: myAnswer,
-    improved_answer: input.improved.trim().slice(0, 4000) || null,
-    feedback: input.note.trim().slice(0, 500) || null,
-  });
-  if (error) return { ok: false as const, error: "Could not save. Please try again." };
-  return { ok: true as const };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false as const, error: db };
+  try {
+    await db.answer_bank.insertOne({
+      question,
+      category: input.category.slice(0, 30) || null,
+      my_answer: myAnswer,
+      improved_answer: input.improved.trim().slice(0, 4000) || null,
+      feedback: input.note.trim().slice(0, 500) || null,
+      updated_at: new Date(),
+    });
+    return { ok: true as const };
+  } catch (err) {
+    logDbError("saveToAnswerBank", err);
+    return { ok: false as const, error: SAVE_FAILED };
+  }
 }
 
 export async function updateAnswer(id: string, improved: string) {
   if (!isUuid(id)) return { ok: false as const };
-  const supabase = await createClient();
-  const { error } = await supabase.from("answer_bank").update({ improved_answer: improved.trim().slice(0, 4000) }).eq("id", id);
-  return { ok: !error };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false as const };
+  try {
+    const res = await db.answer_bank.updateOne({ _id: id }, { $set: { improved_answer: improved.trim().slice(0, 4000), updated_at: new Date() } });
+    return { ok: res.matchedCount === 1 };
+  } catch (err) {
+    logDbError("updateAnswer", err);
+    return { ok: false as const };
+  }
 }
 
 export async function deleteAnswer(id: string) {
   if (!isUuid(id)) return { ok: false as const };
-  const supabase = await createClient();
-  const { error } = await supabase.from("answer_bank").delete().eq("id", id);
-  return { ok: !error };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false as const };
+  try {
+    const res = await db.answer_bank.deleteOne({ _id: id });
+    return { ok: res.deletedCount === 1 };
+  } catch (err) {
+    logDbError("deleteAnswer", err);
+    return { ok: false as const };
+  }
 }

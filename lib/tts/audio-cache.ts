@@ -1,6 +1,6 @@
 /**
  * Saves made audio in THIS browser (IndexedDB), so a sentence is made only once.
- * Never in Supabase (no storage cost). Every call is safe: if storage is blocked, it just does nothing.
+ * Never on the server (no storage cost). Every call is safe: if storage is blocked, it just does nothing.
  */
 
 const DB = "taletalk-audio";

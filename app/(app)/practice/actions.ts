@@ -23,7 +23,9 @@ import {
   WORD_HELPER,
   WRITING_CHECK,
 } from "@/lib/prompts";
-import { createClient } from "@/lib/supabase/server";
+import { logDbError } from "@/lib/db/mongo";
+import { isDuplicate } from "@/lib/db/scoped";
+import { actionDb } from "@/lib/session";
 
 type Fail = { ok: false; error: string };
 
@@ -137,8 +139,7 @@ export async function translatePractice(direction: TranslateDirection, text: str
     };
     // Only MY English is checked (in Hindi → English, only when I gave a try).
     if (direction === "en-hi" || mine) {
-      const supabase = await createClient();
-      await saveMistakes(supabase, result.mistakes, "practice.translate");
+      await saveMistakes(result.mistakes, "practice.translate");
     } else {
       result.mistakes = [];
       result.is_correct = true;
@@ -159,8 +160,7 @@ export async function runGrammarCheck(text: string) {
     const profile = await getProfile();
     const result = await checkGrammar(t, { feature: "practice.grammar", hindi: profile.hindiHelp });
     result.score = clampScore(result.score);
-    const supabase = await createClient();
-    await saveMistakes(supabase, result.mistakes, "practice.grammar");
+    await saveMistakes(result.mistakes, "practice.grammar");
     return result;
   });
 }
@@ -306,20 +306,29 @@ export async function getSituationPhrases(situation: string, tone: Tone) {
 export async function savePhrase(situation: string, phrase: string, note: string) {
   const p = phrase.trim().slice(0, 300);
   if (!p) return { ok: false as const, error: "Nothing to save." };
-  const supabase = await createClient();
-  const { error } = await supabase
-    .from("saved_phrases")
-    .insert({ situation: situation.trim().slice(0, 150) || "General", phrase: p, usage_note: note.trim().slice(0, 300) || null });
-  if (error?.code === "23505") return { ok: true as const, already: true };
-  if (error) return { ok: false as const, error: "Could not save. Please try again." };
-  return { ok: true as const, already: false };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false as const, error: db };
+  try {
+    await db.saved_phrases.insertOne({ situation: situation.trim().slice(0, 150) || "General", phrase: p, usage_note: note.trim().slice(0, 300) || null });
+    return { ok: true as const, already: false };
+  } catch (err) {
+    if (isDuplicate(err)) return { ok: true as const, already: true };
+    logDbError("savePhrase", err);
+    return { ok: false as const, error: "Could not save. Please try again." };
+  }
 }
 
 export async function deletePhrase(id: string) {
   if (!/^[0-9a-f-]{36}$/i.test(id)) return { ok: false as const };
-  const supabase = await createClient();
-  const { error } = await supabase.from("saved_phrases").delete().eq("id", id);
-  return { ok: !error };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false as const };
+  try {
+    const res = await db.saved_phrases.deleteOne({ _id: id });
+    return { ok: res.deletedCount === 1 };
+  } catch (err) {
+    logDbError("deletePhrase", err);
+    return { ok: false as const };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -379,8 +388,7 @@ export async function checkWriting(text: string, topic: string): Promise<{ ok: t
       score: clampScore(res.score),
       tip: res.tip,
     };
-    const supabase = await createClient();
-    await saveMistakes(supabase, result.paragraphs.flatMap((p) => p.notes), "practice.writing");
+    await saveMistakes(result.paragraphs.flatMap((p) => p.notes), "practice.writing");
     return result;
   });
 }
@@ -439,8 +447,7 @@ export async function continueStoryTogether(storySoFar: string, myPart: string) 
       schema: TURN_SCHEMA,
       maxTokens: 2000,
     });
-    const supabase = await createClient();
-    await saveMistakes(supabase, turn.notes, "practice.story");
+    await saveMistakes(turn.notes, "practice.story");
     return turn;
   });
 }

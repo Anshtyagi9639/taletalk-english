@@ -11,9 +11,11 @@ function localDate() {
 /**
  * Counts active time on a page (visible + I did something in the last 2 minutes)
  * and adds one minute to today's log for `feature` every 60 active seconds.
+ * `enabled = false`: count nothing (e.g. I chose not to save my progress).
  */
-export function useActiveMinutes(feature: MinuteFeature) {
+export function useActiveMinutes(feature: MinuteFeature, enabled = true) {
   useEffect(() => {
+    if (!enabled) return;
     let active = 0;
     let last = Date.now();
     const mark = () => (last = Date.now());
@@ -30,5 +32,5 @@ export function useActiveMinutes(feature: MinuteFeature) {
       clearInterval(timer);
       events.forEach((e) => window.removeEventListener(e, mark));
     };
-  }, [feature]);
+  }, [feature, enabled]);
 }

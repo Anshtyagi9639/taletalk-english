@@ -1,4 +1,4 @@
-import { BookOpen, ChevronRight, Dumbbell, Flame, GraduationCap, Headphones, Mic, MessageCircle, RotateCcw, Sparkles } from "lucide-react";
+import { BookOpen, ChevronRight, Dumbbell, Flame, GraduationCap, Headphones, Mic, MessageCircle, RotateCcw, Sparkles, HeartHandshake } from "lucide-react";
 import Link from "next/link";
 import { Suspense, type ReactNode } from "react";
 import { BookCover } from "@/components/library/book-cover";
@@ -205,6 +205,7 @@ async function TodayContent() {
         {/* Quick practice */}
         <Panel className="lg:col-start-3 lg:row-start-3" icon={<Dumbbell />} title="Quick practice" tone="muted">
           <ul className="-mx-2 space-y-0.5">
+            <QuickLink href="/friend" icon={<HeartHandshake />} text="Talk to a Friend" />
             <QuickLink href="/library/create" icon={<Sparkles />} text="Create a new story" />
             <QuickLink href="/speak" icon={<Mic />} text="Pronunciation practice" />
             <QuickLink href="/practice/grammar" icon={<Dumbbell />} text="Check my grammar" />

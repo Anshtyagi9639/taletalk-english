@@ -1,5 +1,5 @@
 import "server-only";
-import { createClient } from "@/lib/supabase/server";
+import { requireUserDb } from "@/lib/session";
 
 /** Our own daily AI limit (same as LIMITS.perDay in lib/ai.ts). */
 const DAILY_LIMIT = 1500;
@@ -8,6 +8,8 @@ const FEATURE_GROUPS: [RegExp, string][] = [
   [/voice$|^speak\.check|^check\.stt/, "Speech-to-text"],
   [/^reader\./, "Reader help"],
   [/^talk\./, "Talk with Alex"],
+  [/^friend\./, "Talk to a Friend"],
+  [/^watch\./, "Watch & Read"],
   [/^practice\.|^grammar/, "Practice tools"],
   [/^interview\./, "Interview"],
   [/^story\.|^photo\./, "Stories & book photos"],
@@ -21,19 +23,23 @@ function group(feature: string) {
 
 /** AI requests this month (my time zone) and in the last 24 hours. */
 export async function getAiUsageThisMonth(today: string) {
-  const supabase = await createClient();
-  const monthStart = `${today.slice(0, 8)}01T00:00:00`;
-  const dayAgo = new Date(Date.now() - 86_400_000).toISOString();
-  const [{ data }, { count }] = await Promise.all([
-    supabase.from("ai_usage").select("feature").gte("created_at", monthStart).limit(20000),
-    supabase.from("ai_usage").select("id", { count: "exact", head: true }).gte("created_at", dayAgo),
+  const db = await requireUserDb();
+  const monthStart = new Date(`${today.slice(0, 8)}01T00:00:00Z`);
+  const dayAgo = new Date(Date.now() - 86_400_000);
+  const [perFeature, count] = await Promise.all([
+    db.ai_usage.aggregate([{ $match: { created_at: { $gte: monthStart } } }, { $group: { _id: "$feature", n: { $sum: 1 } } }]).toArray(),
+    db.ai_usage.countDocuments({ created_at: { $gte: dayAgo } }),
   ]);
-  const rows = (data ?? []) as { feature: string }[];
   const byGroup = new Map<string, number>();
-  for (const r of rows) byGroup.set(group(r.feature), (byGroup.get(group(r.feature)) ?? 0) + 1);
+  let calls = 0;
+  for (const r of perFeature) {
+    const name = group(String(r._id));
+    byGroup.set(name, (byGroup.get(name) ?? 0) + (r.n as number));
+    calls += r.n as number;
+  }
   return {
-    calls: rows.length,
-    today: count ?? 0,
+    calls,
+    today: count,
     dailyLimit: DAILY_LIMIT,
     groups: [...byGroup.entries()].map(([name, calls]) => ({ name, calls })).sort((a, b) => b.calls - a.calls),
   };

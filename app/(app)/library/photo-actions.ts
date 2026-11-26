@@ -6,7 +6,9 @@ import { matchScore } from "@/lib/books/match";
 import { getOpenLibraryWork, searchOpenLibraryByTitle } from "@/lib/books/openlibrary";
 import { LEVELS, type GutenbergResult, type Level, type OpenLibraryResult } from "@/lib/books/types";
 import { BOOK_PHOTO, BOOK_SUMMARY } from "@/lib/prompts";
-import { createClient } from "@/lib/supabase/server";
+import { addProgressRow } from "@/lib/books/save";
+import { logDbError } from "@/lib/db/mongo";
+import { actionDb } from "@/lib/session";
 
 // ---------------------------------------------------------------------------
 // 1. Photo → title + author
@@ -72,9 +74,8 @@ export async function findBookMatches(title: string, author: string): Promise<{ 
   const a = author.trim().slice(0, 100) || null;
   if (t.length < 2) return { ok: false, error: "Please type the book title." };
 
-  const supabase = await createClient();
-  const { data: auth } = await supabase.auth.getClaims();
-  if (!auth?.claims) return { ok: false, error: "Please log in again." };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false, error: db };
 
   const [classics, info] = await Promise.allSettled([
     searchClassics(a ? `${t} ${a}` : t, "all"),
@@ -129,13 +130,17 @@ export async function addInfoOnlyBook(input: {
   author: string | null;
   year: number | null;
 }): Promise<{ ok: true; bookId: string; already: boolean } | { ok: false; error: string }> {
-  const supabase = await createClient();
-  const { data: auth } = await supabase.auth.getClaims();
-  if (!auth?.claims) return { ok: false, error: "Please log in again." };
+  const db = await actionDb();
+  if (typeof db === "string") return { ok: false, error: db };
 
   const url = `https://openlibrary.org${input.key}`;
-  const { data: existing } = await supabase.from("books").select("id").eq("external_url", url).maybeSingle();
-  if (existing) return { ok: true, bookId: existing.id, already: true };
+  try {
+    const existing = await db.books.findOne({ external_url: url }, { projection: { _id: 1 } });
+    if (existing) return { ok: true, bookId: existing._id as unknown as string, already: true };
+  } catch (err) {
+    logDbError("addInfoOnlyBook", err);
+    return { ok: false, error: "Could not save the book. Please try again." };
+  }
 
   let work;
   try {
@@ -165,9 +170,8 @@ export async function addInfoOnlyBook(input: {
   );
   if (!answer.ok) return { ok: false, error: answer.error };
 
-  const { data, error } = await supabase
-    .from("books")
-    .insert({
+  try {
+    const bookId = await db.books.insertOne({
       title,
       author,
       cover_url: work.coverUrl,
@@ -179,14 +183,14 @@ export async function addInfoOnlyBook(input: {
       summary: answer.data.summary.slice(0, 4000),
       external_url: url,
       published_year: input.year,
-    })
-    .select("id")
-    .single();
-  if (error) {
-    console.error("addInfoOnlyBook failed:", error.message);
+      word_count: 0,
+      chapter_count: 0,
+    });
+    // So it shows in the "Want to read" tab.
+    await addProgressRow(db, bookId);
+    return { ok: true, bookId, already: false };
+  } catch (err) {
+    logDbError("addInfoOnlyBook", err);
     return { ok: false, error: "Could not save the book. Please try again." };
   }
-  // So it shows in the "Want to read" tab.
-  await supabase.from("reading_progress").insert({ book_id: data.id, status: "want" });
-  return { ok: true, bookId: data.id, already: false };
 }

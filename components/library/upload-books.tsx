@@ -4,18 +4,17 @@ import { Check, CircleAlert, FileUp, Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useRef, useState, type DragEvent } from "react";
-import { processUpload } from "@/app/(app)/library/actions";
+import { addUploadChapters, cancelUpload, finishUpload, startUpload } from "@/app/(app)/library/actions";
 import { buttonVariants } from "@/components/ui/button";
-import { MAX_UPLOAD_BYTES, UPLOAD_TYPES, uploadExt } from "@/lib/books/upload-types";
-import { createClient } from "@/lib/supabase/client";
-import { getSupabaseEnv } from "@/lib/supabase/env";
+import type { ChapterDraft } from "@/lib/books/types";
+import { MAX_UPLOAD_BYTES, uploadExt } from "@/lib/books/upload-types";
 import { cn } from "@/lib/utils";
 
 type Item = {
   id: string;
   file: File;
   state: "waiting" | "uploading" | "reading" | "done" | "error";
-  progress: number; // 0-100 while uploading
+  progress: number; // 0-100 while saving the chapters
   error?: string;
   bookId?: string;
   chapters?: number;
@@ -27,31 +26,45 @@ function sizeText(bytes: number) {
   return bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-/**
- * Sends a file straight from the browser to Supabase Storage, with progress.
- * (Big files cannot go through our server: Vercel allows only 4.5 MB per request.)
- */
-function uploadToStorage(file: File, path: string, token: string, onProgress: (pct: number) => void) {
-  const env = getSupabaseEnv();
-  if (!env) return Promise.reject(new Error("Supabase is not set up."));
-  const ext = uploadExt(file.name)!;
-  return new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", `${env.url}/storage/v1/object/books/${path}`);
-    xhr.setRequestHeader("Authorization", `Bearer ${token}`);
-    xhr.setRequestHeader("apikey", env.key);
-    xhr.setRequestHeader("Content-Type", UPLOAD_TYPES[ext]);
-    xhr.setRequestHeader("x-upsert", "false");
-    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(Math.round((e.loaded / e.total) * 100));
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) return resolve();
-      if (xhr.status === 413) return reject(new Error("This file is too big (max 50 MB)."));
-      if (xhr.status === 401 || xhr.status === 403) return reject(new Error("Please log in again."));
-      reject(new Error("The upload failed. Please try again."));
-    };
-    xhr.onerror = () => reject(new Error("The upload failed. Please check your internet."));
-    xhr.send(file);
+/** One request carries at most this much text (the server accepts 2 MB per Server Action). */
+const PART_CHARS = 500_000;
+
+/** Groups chapters into parts small enough for one request. */
+function toParts(chapters: ChapterDraft[]) {
+  const parts: { first: number; chapters: { title: string; content: string }[] }[] = [];
+  let size = 0;
+  chapters.forEach((c, i) => {
+    const last = parts[parts.length - 1];
+    const len = c.content.length + c.title.length;
+    if (!last || size + len > PART_CHARS || last.chapters.length >= 100) {
+      parts.push({ first: i + 1, chapters: [] });
+      size = 0;
+    }
+    parts[parts.length - 1].chapters.push({ title: c.title, content: c.content });
+    size += len;
   });
+  return parts;
+}
+
+/** Text from the middle of the book (skips prefaces), for the level check on the server. */
+function levelSample(chapters: ChapterDraft[]) {
+  let sample = "";
+  for (let i = Math.floor(chapters.length / 3); i < chapters.length && sample.length < 20000; i++) sample += `${chapters[i].content}\n\n`;
+  return sample.slice(0, 20000);
+}
+
+/** A problem with a message that is safe to show (from our server or the file reader). */
+class UploadError extends Error {}
+
+/** Tries a request twice (a short internet drop should not lose the whole book). */
+async function twice<T extends { ok: boolean }>(run: () => Promise<T>): Promise<T> {
+  try {
+    const first = await run();
+    if (first.ok) return first;
+  } catch {
+    // try again below
+  }
+  return run();
 }
 
 /** "Upload my own books": drag & drop or choose files (PDF, EPUB, DOCX, TXT). */
@@ -78,29 +91,48 @@ export function UploadBooks() {
     void runQueue();
   }
 
-  /** One file at a time: upload → read on the server. */
+  /**
+   * One file at a time: read the file HERE (in the browser) → send only the text, in parts.
+   * The original file never leaves the device.
+   */
   async function runQueue() {
     if (busy.current) return;
     busy.current = true;
     let addedAny = false;
     while (queue.current.length > 0) {
       const item = queue.current.shift()!;
+      let bookId: string | null = null;
       try {
-        const { data } = await createClient().auth.getSession();
-        const session = data.session;
-        if (!session) throw new Error("Please log in again.");
-        const path = `${session.user.id}/${crypto.randomUUID()}.${uploadExt(item.file.name)}`;
+        patch(item.id, { state: "reading" });
+        // The parsers (PDF, EPUB, DOCX) load only when needed.
+        const { parseBookFile } = await import("@/lib/books/parse");
+        const book = await parseBookFile(new Uint8Array(await item.file.arrayBuffer()), item.file.name);
 
         patch(item.id, { state: "uploading", progress: 0 });
-        await uploadToStorage(item.file, path, session.access_token, (progress) => patch(item.id, { progress }));
+        const started = await twice(() =>
+          startUpload({ title: book.title, author: book.author, chapterCount: book.chapters.length, levelSample: levelSample(book.chapters) }),
+        );
+        if (!started.ok) throw new UploadError(started.error);
+        bookId = started.bookId;
 
-        patch(item.id, { state: "reading" });
-        const result = await processUpload(path, item.file.name);
-        if (!result.ok) throw new Error(result.error);
+        const parts = toParts(book.chapters);
+        for (let i = 0; i < parts.length; i++) {
+          const sent = await twice(() => addUploadChapters(started.bookId, parts[i].first, parts[i].chapters));
+          if (!sent.ok) throw new UploadError(sent.error);
+          patch(item.id, { progress: Math.round(((i + 1) / parts.length) * 100) });
+        }
+
+        const result = await twice(() => finishUpload(started.bookId));
+        if (!result.ok) throw new UploadError(result.error);
+        bookId = null;
         patch(item.id, { state: "done", bookId: result.bookId, chapters: result.chapters });
         addedAny = true;
       } catch (err) {
-        patch(item.id, { state: "error", error: err instanceof Error ? err.message : "Something went wrong." });
+        if (bookId) void cancelUpload(bookId).catch(() => {}); // remove the half-saved book
+        const safe = err instanceof UploadError || (err instanceof Error && err.name === "ParseError");
+        if (!safe) console.error("upload failed:", err);
+        const fallback = navigator.onLine ? "Sorry, we could not read this file. Please try again." : "The upload failed. Please check your internet.";
+        patch(item.id, { state: "error", error: safe ? (err as Error).message : fallback });
       }
     }
     busy.current = false;
@@ -155,7 +187,7 @@ export function UploadBooks() {
                   <p className="text-sm text-muted-foreground">
                     {sizeText(i.file.size)} ·{" "}
                     {i.state === "waiting" && "Waiting…"}
-                    {i.state === "uploading" && `Uploading ${i.progress}%`}
+                    {i.state === "uploading" && `Saving ${i.progress}%`}
                     {i.state === "reading" && "Reading the book…"}
                     {i.state === "done" && `Added · ${i.chapters} chapters`}
                     {i.state === "error" && "Could not add"}

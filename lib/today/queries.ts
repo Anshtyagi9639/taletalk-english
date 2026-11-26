@@ -5,7 +5,9 @@ import { readingMinutes } from "@/lib/books/levels";
 import type { Level, ReadingStatus } from "@/lib/books/types";
 import { addDays, dayNumber, todayIn, TZ_COOKIE, validTimeZone } from "@/lib/dates";
 import type { Profile } from "@/lib/profile";
-import { createClient } from "@/lib/supabase/server";
+import { BOOK_PROJECTION, progressByBook, READY_BOOK } from "@/lib/books/queries";
+import { out, outAll } from "@/lib/db/scoped";
+import { requireUserDb } from "@/lib/session";
 import { genresForInterests, INTERESTS, TALK_TOPICS } from "@/lib/topics";
 import { DAY_WORDS } from "./words";
 
@@ -24,14 +26,11 @@ export async function getToday() {
 // ---------------------------------------------------------------------------
 
 export async function getStreakAndMinutes(date: string) {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("practice_log")
-    .select("feature, date, minutes")
-    .gte("date", addDays(date, -400))
-    .lte("date", date);
-  const rows = data ?? [];
-  const activeDays = new Set(rows.filter((r) => r.minutes > 0).map((r) => r.date as string));
+  const db = await requireUserDb();
+  const rows = (await db.practice_log
+    .find({ date: { $gte: addDays(date, -400), $lte: date } }, { projection: { _id: 0, feature: 1, date: 1, minutes: 1 } })
+    .toArray()) as unknown as { feature: string; date: string; minutes: number }[];
+  const activeDays = new Set(rows.filter((r) => r.minutes > 0).map((r) => r.date));
 
   // Count back from today (or from yesterday, if I have not practised yet today).
   let day = activeDays.has(date) ? date : addDays(date, -1);
@@ -73,7 +72,7 @@ type Candidate = {
   source: string;
   word_count: number;
   chapter_count: number;
-  reading_progress: { status: ReadingStatus }[] | null;
+  status: ReadingStatus;
 };
 
 export type PlanBook = Pick<Candidate, "id" | "title" | "author" | "cover_url" | "level" | "word_count">;
@@ -87,7 +86,7 @@ function jitter(date: string, id: string) {
 }
 
 function score(b: Candidate, profile: Profile, liked: Set<string>, recent: Set<string>, date: string) {
-  const status = b.reading_progress?.[0]?.status ?? "want";
+  const status = b.status;
   const reasons: { weight: number; text: string }[] = [];
   let s = 0;
 
@@ -131,37 +130,55 @@ function score(b: Candidate, profile: Profile, liked: Set<string>, recent: Set<s
 
 /** Today's plan: made once per day, then read from the database. */
 export async function getDailyPlan(date: string, profile: Profile): Promise<DailyPlan> {
-  const supabase = await createClient();
-  const select = "story:books!daily_plan_story_book_id_fkey(id, title, author, cover_url, level, word_count), backup:books!daily_plan_backup_book_id_fkey(id, title, author, cover_url, level, word_count), reason, completed";
+  const db = await requireUserDb();
+  const planBook = async (id: string | null) => {
+    if (!id) return null;
+    const b = await db.books.findOne({ _id: id, ...READY_BOOK }, { projection: { title: 1, author: 1, cover_url: 1, level: 1, word_count: 1 } });
+    return b ? out<PlanBook>(b) : null;
+  };
 
-  const { data: existing } = await supabase.from("daily_plan").select(select).eq("date", date).maybeSingle();
-  if (existing) return existing as unknown as DailyPlan;
+  const existing = await db.daily_plan.findOne({ date });
+  if (existing) {
+    const [story, backup] = await Promise.all([planBook(existing.story_book_id ?? null), planBook(existing.backup_book_id ?? null)]);
+    return { story, backup, reason: existing.reason ?? null, completed: Boolean(existing.completed) };
+  }
 
   // Make today's plan.
-  const [{ data: books }, { data: recentPlans }] = await Promise.all([
-    supabase
-      .from("books")
-      .select("id, title, author, cover_url, level, genre, source, word_count, chapter_count, reading_progress(status)")
-      .neq("source", "info_only")
-      .gt("chapter_count", 0),
-    supabase.from("daily_plan").select("story_book_id").gte("date", addDays(date, -7)).lt("date", date),
+  const [books, recentPlans] = await Promise.all([
+    candidates(),
+    db.daily_plan.find({ date: { $gte: addDays(date, -7), $lt: date } }, { projection: { story_book_id: 1 } }).toArray(),
   ]);
-  const recent = new Set((recentPlans ?? []).map((p) => p.story_book_id as string));
+  const recent = new Set(recentPlans.map((p) => p.story_book_id as string));
   const liked = genresForInterests(profile.interests);
-  const ranked = ((books ?? []) as unknown as Candidate[])
-    .filter((b) => (b.reading_progress?.[0]?.status ?? "want") !== "finished")
+  const ranked = books
+    .filter((b) => b.status !== "finished")
     .map((b) => ({ b, ...score(b, profile, liked, recent, date) }))
     .sort((x, y) => y.s - x.s);
 
   const story = ranked[0];
   const backup = ranked[1];
-  await supabase.from("daily_plan").upsert(
-    { date, story_book_id: story?.b.id ?? null, backup_book_id: backup?.b.id ?? null, reason: story?.reason ?? null },
-    { onConflict: "user_id,date", ignoreDuplicates: true },
-  );
+  // Only the first request of the day writes the plan (unique user + date).
+  await db.daily_plan.updateOne(
+    { date },
+    { $setOnInsert: { story_book_id: story?.b.id ?? null, backup_book_id: backup?.b.id ?? null, reason: story?.reason ?? null, completed: false } },
+    { upsert: true },
+  ).catch(() => {}); // two tabs at the same moment: the other one won, fine
   const pick = (c?: { b: Candidate }) =>
     c ? { id: c.b.id, title: c.b.title, author: c.b.author, cover_url: c.b.cover_url, level: c.b.level, word_count: c.b.word_count } : null;
   return { story: pick(story), backup: pick(backup), reason: story?.reason ?? null, completed: false };
+}
+
+/** My readable books (not "info only", with chapters) and their reading status. */
+async function candidates(limit = 300): Promise<Candidate[]> {
+  const db = await requireUserDb();
+  const docs = await db.books
+    .find({ ...READY_BOOK, source: { $ne: "info_only" }, chapter_count: { $gt: 0 } }, { projection: BOOK_PROJECTION, sort: { created_at: -1 }, limit })
+    .toArray();
+  const progress = await progressByBook(docs.map((d) => d._id as unknown as string));
+  return docs.map((d) => {
+    const b = out<Omit<Candidate, "status">>(d);
+    return { ...b, status: progress.get(b.id)?.status ?? "want" };
+  });
 }
 
 export type MoodPicks = { relax: PlanBook | null; challenge: PlanBook | null };
@@ -171,17 +188,8 @@ export type MoodPicks = { relax: PlanBook | null; challenge: PlanBook | null };
  * ("Learn" is today's planned story.) Only unfinished books from my library.
  */
 export async function getMoodPicks(profile: Profile, exclude: string | null): Promise<MoodPicks> {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("books")
-    .select("id, title, author, cover_url, level, genre, source, word_count, chapter_count, reading_progress(status)")
-    .neq("source", "info_only")
-    .gt("chapter_count", 0)
-    .limit(300);
   const mine = LEVEL_ORDER.indexOf(profile.level);
-  const books = ((data ?? []) as unknown as Candidate[]).filter(
-    (b) => b.id !== exclude && (b.reading_progress?.[0]?.status ?? "want") !== "finished",
-  );
+  const books = (await candidates()).filter((b) => b.id !== exclude && b.status !== "finished");
   const diff = (b: Candidate) => (b.level ? LEVEL_ORDER.indexOf(b.level) - mine : 0);
   const relax = books.filter((b) => diff(b) <= 0).sort((a, b) => diff(a) - diff(b) || a.word_count - b.word_count)[0];
   const challenge = books.filter((b) => diff(b) >= 1).sort((a, b) => diff(a) - diff(b) || a.word_count - b.word_count)[0];
@@ -198,15 +206,12 @@ export type WordOfDay = { word: string; meaning: string; example: string | null;
 
 /** One of MY saved words that is due for review, or a useful word for my level. */
 export async function getWordOfDay(date: string, level: Level): Promise<WordOfDay> {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("saved_words")
-    .select("word, meaning, example")
-    .lte("next_review_date", date)
-    .order("next_review_date")
-    .limit(1)
-    .maybeSingle();
-  if (data) return { word: data.word, meaning: data.meaning, example: data.example, mine: true };
+  const db = await requireUserDb();
+  const data = await db.saved_words.findOne(
+    { next_review_date: { $lte: date } },
+    { projection: { word: 1, meaning: 1, example: 1 }, sort: { next_review_date: 1, _id: 1 } },
+  );
+  if (data) return { word: data.word, meaning: data.meaning, example: data.example ?? null, mine: true };
 
   const forLevel = DAY_WORDS.filter((w) => w.level === (level === "A1" ? "A2" : level === "C2" ? "C1" : level));
   const w = forLevel[dayNumber(date) % forLevel.length];
@@ -221,25 +226,19 @@ export type ReviewMistake = { id: string; wrong: string; right: string; reason: 
 
 /** Up to 5 mistakes to practise: yesterday's first, then the ones I got wrong most recently. */
 export async function getMistakesToReview(date: string): Promise<ReviewMistake[]> {
-  const supabase = await createClient();
-  const fields = "id, wrong, right, reason, type";
-  const { data: yesterday } = await supabase
-    .from("mistakes")
-    .select(fields)
-    .gte("created_at", `${addDays(date, -1)}T00:00:00Z`)
-    .lt("created_at", `${date}T00:00:00Z`)
-    .order("created_at", { ascending: false })
-    .limit(5);
-  const list = (yesterday ?? []) as ReviewMistake[];
+  const db = await requireUserDb();
+  const projection = { wrong: 1, right: 1, reason: 1, type: 1 };
+  const yesterday = await db.mistakes
+    .find(
+      { created_at: { $gte: new Date(`${addDays(date, -1)}T00:00:00Z`), $lt: new Date(`${date}T00:00:00Z`) } },
+      { projection, sort: { created_at: -1 }, limit: 5 },
+    )
+    .toArray();
+  const list = outAll<ReviewMistake>(yesterday);
   if (list.length >= 5) return list;
 
-  const { data: more } = await supabase
-    .from("mistakes")
-    .select(fields)
-    .order("correct_count")
-    .order("created_at", { ascending: false })
-    .limit(10);
-  for (const m of (more ?? []) as ReviewMistake[]) {
+  const more = await db.mistakes.find({}, { projection, sort: { correct_count: 1, created_at: -1 }, limit: 10 }).toArray();
+  for (const m of outAll<ReviewMistake>(more)) {
     if (list.length >= 5) break;
     if (!list.some((x) => x.id === m.id)) list.push(m);
   }

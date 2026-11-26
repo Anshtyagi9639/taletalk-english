@@ -1,6 +1,7 @@
 import "server-only";
 import { isUuid } from "@/lib/books/queries";
-import { createClient } from "@/lib/supabase/server";
+import { out } from "@/lib/db/scoped";
+import { requireUserDb } from "@/lib/session";
 import type { TalkMessage, TalkSummary } from "@/lib/talk";
 
 export type Conversation = {
@@ -16,13 +17,9 @@ export type Conversation = {
 
 export async function getConversation(id: string): Promise<Conversation | null> {
   if (!isUuid(id)) return null;
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("conversations")
-    .select("id, kind, topic, title, messages, summary, ended, updated_at")
-    .eq("id", id)
-    .maybeSingle();
-  return (data as Conversation | null) ?? null;
+  const db = await requireUserDb();
+  const doc = await db.conversations.findOne({ _id: id }, { projection: { kind: 1, topic: 1, title: 1, messages: 1, summary: 1, ended: 1, updated_at: 1 } });
+  return doc ? out<Conversation>(doc) : null;
 }
 
 export type ConversationListItem = {
@@ -36,13 +33,11 @@ export type ConversationListItem = {
 
 /** My recent chats (newest first). */
 export async function getRecentConversations(limit = 8): Promise<ConversationListItem[]> {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("conversations")
-    .select("id, title, ended, updated_at, messages, summary")
-    .order("updated_at", { ascending: false })
-    .limit(limit);
-  return (data ?? []).map((c) => ({
+  const db = await requireUserDb();
+  const docs = await db.conversations
+    .find({}, { projection: { title: 1, ended: 1, updated_at: 1, messages: 1, summary: 1 }, sort: { updated_at: -1 }, limit })
+    .toArray();
+  return docs.map((d) => out<Conversation>(d)).map((c) => ({
     id: c.id,
     title: c.title,
     ended: c.ended,

@@ -18,7 +18,7 @@ Build step by step. After each phase, run the app, fix errors, and tell me what 
 |------|--------|-----|
 | Framework | Next.js (latest, App Router) + TypeScript | Frontend + backend in one project |
 | UI | Tailwind CSS + shadcn/ui | Clean, mobile friendly |
-| Database + file storage | Supabase (free tier: Postgres + Storage) | Store books, progress, uploads |
+| Database | MongoDB Atlas (official `mongodb` driver, free M0), decided Nov 2026 | Store books, progress, chats |
 | AI (main: paid OpenAI API, decided Nov 2026) | OpenAI API via official `openai` SDK (main) + Groq free tier (backup on no credit/429/errors) | Chat, grammar, stories, interview |
 | Image reading (book cover photo) | OpenAI (OPENAI_MODEL must read images) | Read title/author from a photo |
 | Speech-to-text | Browser Web Speech API (Talk, live) + Groq Whisper free (Speak, Interview) | Check my speaking |
@@ -26,7 +26,7 @@ Build step by step. After each phase, run the app, fix errors, and tell me what 
 | Book search | Gutendex API (Project Gutenberg) + Open Library API | Free public-domain books and book info |
 | File parsing | `pdfjs-dist` (PDF), `epubjs` or `epub2` (EPUB), plain text (TXT), `mammoth` (DOCX) | Read uploaded books |
 | Deploy | Vercel (free) | GitHub push → live link |
-| Login | Supabase Auth (email + password, one user) | Private app |
+| Login | Better Auth (email + password, sessions in MongoDB) | Private app |
 
 ### Environment variables (`.env.local`, never commit)
 ```
@@ -35,9 +35,10 @@ OPENAI_MODEL=gpt-6-luna  # tested: strict JSON schema + images
 GROQ_API_KEY=            # free: console.groq.com → API Keys
 GROQ_MODEL=openai/gpt-oss-120b
 GROQ_STT_MODEL=whisper-large-v3-turbo
-NEXT_PUBLIC_SUPABASE_URL=
-NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=   # new Supabase "publishable" key
-SUPABASE_SECRET_KEY=                    # new Supabase "secret" key (server only)
+MONGODB_URI=             # Atlas → Connect → Drivers (readWrite user on ONE database; server only)
+MONGODB_DB_NAME=Taletalk
+BETTER_AUTH_SECRET=      # long random secret for login cookies (different on Vercel)
+BETTER_AUTH_URL=         # optional: main site link
 ```
 - AI keys are used ONLY on the server. Never send them to the browser.
 - Only paid service: the OpenAI API (my decision, Nov 2026). Everything else stays free; no other paid API or package.
@@ -190,7 +191,7 @@ Library page features:
 
 ---
 
-## 4. Database Tables (Supabase)
+## 4. Database Tables (now MongoDB collections with the same names — see `lib/db/indexes.ts`)
 - `profiles` (user_id, level, interests text[], daily_goal_minutes, hindi_help bool, voice)
 - `books` (id, user_id, title, author, cover_url, source: 'gutenberg'|'upload'|'ai'|'info_only',
   level, genre, is_public_domain bool, file_path, summary, created_at)
@@ -287,3 +288,32 @@ Next.js version rules: @AGENTS.md
 - Reader settings (per device): theme, font (`READING_FONTS`), size, line height — shown in the Reader and in Settings.
 - Server pages must not pass icon components into "use client" components (not serializable): keep such
   wrappers (e.g. `components/settings/group.tsx`) server-safe.
+
+## 9. Decisions: MongoDB migration (Nov 2026, agreed with me)
+- Supabase is replaced: MongoDB Atlas (data) + Better Auth (login). Supabase is no longer used at run time;
+  `supabase/` is kept as history and for `scripts/migrate-from-supabase.mjs` (one-time copy, by email).
+- No RLS in MongoDB: every user query goes through `userDb()` / `requireUserDb()` / `actionDb()` in `lib/session.ts`
+  (`lib/db/scoped.ts` always adds `user_id`). Never use a raw collection for user data.
+- Ids are uuid strings (`_id`), dates are `Date`; `out()` turns documents into plain objects (`id`, ISO dates).
+- `proxy.ts` only checks that a login cookie exists; the real check is on the server. Old cookies → `/auth/expired`.
+- Uploads: the browser reads the file and sends only the chapter text in parts; original files are not stored.
+- Atlas Network Access = 0.0.0.0/0 (Vercel free has no fixed IP) + readWrite-only user + strong password.
+- Tests: `scripts/test-e2e.mjs` and `scripts/test-friend.mjs`, only on a `*_test` database.
+
+## 10. Talk to a Friend (Nov 2026)
+- Route `/friend` (+ `/friend/[id]`), collection `friend_chats` (messages inside; no audio is stored).
+- Prompts in `lib/prompts.ts` (`FRIEND_SYSTEM`, `friendSystem()`, `FRIEND_PROMPT_VERSION` — bump it when you change them).
+  `chat({ persona: true })` uses the friend persona instead of the teacher STYLE.
+- Voice reuses the existing pieces: live Web Speech (hands-free with `continuous: false`), Groq Whisper when the
+  browser has no live speech, Kokoro / browser voice for replies. Sound plays by itself only after I start voice mode.
+- The AI is always an AI practice partner (never claims to be human); romance stays respectful, no sexual content.
+
+## 11. Watch & Read (Nov 2026)
+- Reader has two tabs: Books (`/reader`) and Watch & Read (`/reader/watch`, saved items at `/reader/watch/[id]`).
+- Official YouTube only: IFrame Player API (youtube-nocookie host), optional Data API `videos.list` (YOUTUBE_API_KEY),
+  optional OAuth `captions.list/download` for MY OWN videos (GOOGLE_CLIENT_ID/SECRET; token in `youtube_tokens`, max 1 h).
+  Never scrape YouTube, never use private endpoints, never store video files.
+- Transcripts come from paste / TXT / VTT / SRT (`lib/watch/transcript.ts`, parsed again on the server before saving).
+- AI tools: explain + vocabulary get only the selected text; summary + quiz use only the saved transcript (cached);
+  every AI answer is labelled "made by AI, not part of the transcript".
+- Tests: `scripts/test-watch-unit.mjs` (helpers) and `scripts/test-watch.mjs` (browser, fake YouTube player).

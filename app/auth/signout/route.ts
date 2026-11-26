@@ -1,10 +1,14 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { createClient } from "@/lib/supabase/server";
+import { getAuth } from "@/lib/auth";
+import { clearAuthCookies } from "../clear-cookies";
 
-/** POST /auth/signout → log out and go back to the login page. */
+/** POST /auth/signout → log out (delete the session in MongoDB) and go back to the login page. */
 export async function POST(request: NextRequest) {
-  const supabase = await createClient();
-  await supabase.auth.signOut();
+  try {
+    await getAuth().api.signOut({ headers: request.headers });
+  } catch {
+    // Already logged out, or the database is down: the cookie is cleared below anyway.
+  }
   // 303 = after a form POST, open the next page with GET.
-  return NextResponse.redirect(new URL("/login", request.url), { status: 303 });
+  return clearAuthCookies(request, NextResponse.redirect(new URL("/login", request.url), { status: 303 }));
 }

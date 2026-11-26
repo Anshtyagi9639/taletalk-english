@@ -1,7 +1,8 @@
 import "server-only";
 import { isUuid } from "@/lib/books/queries";
 import type { InterviewMode, InterviewQuestion, InterviewReport, InterviewTurn } from "@/lib/interview";
-import { createClient } from "@/lib/supabase/server";
+import { out, outAll } from "@/lib/db/scoped";
+import { requireUserDb } from "@/lib/session";
 
 export type InterviewSession = {
   id: string;
@@ -16,23 +17,15 @@ export type InterviewSession = {
 
 export async function getInterviewSession(id: string): Promise<InterviewSession | null> {
   if (!isUuid(id)) return null;
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("interview_sessions")
-    .select("id, mode, role, questions, turns, report, ended, created_at")
-    .eq("id", id)
-    .maybeSingle();
-  return (data as InterviewSession | null) ?? null;
+  const db = await requireUserDb();
+  const doc = await db.interview_sessions.findOne({ _id: id });
+  return doc ? out<InterviewSession>(doc) : null;
 }
 
 export async function getRecentInterviews(limit = 6) {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("interview_sessions")
-    .select("id, mode, role, questions, turns, report, ended, created_at")
-    .order("created_at", { ascending: false })
-    .limit(limit);
-  return (data ?? []) as InterviewSession[];
+  const db = await requireUserDb();
+  const docs = await db.interview_sessions.find({}, { sort: { created_at: -1 }, limit }).toArray();
+  return outAll<InterviewSession>(docs);
 }
 
 export type BankItem = {
@@ -46,11 +39,9 @@ export type BankItem = {
 };
 
 export async function getAnswerBank(): Promise<BankItem[]> {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("answer_bank")
-    .select("id, question, category, my_answer, improved_answer, feedback, updated_at")
-    .order("updated_at", { ascending: false })
-    .limit(200);
-  return (data ?? []) as BankItem[];
+  const db = await requireUserDb();
+  const docs = await db.answer_bank
+    .find({}, { projection: { question: 1, category: 1, my_answer: 1, improved_answer: 1, feedback: 1, updated_at: 1 }, sort: { updated_at: -1 }, limit: 200 })
+    .toArray();
+  return outAll<BankItem>(docs);
 }

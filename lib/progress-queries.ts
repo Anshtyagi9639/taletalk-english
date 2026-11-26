@@ -1,6 +1,7 @@
 import "server-only";
 import { addDays } from "@/lib/dates";
-import { createClient } from "@/lib/supabase/server";
+import { outAll } from "@/lib/db/scoped";
+import { requireUserDb } from "@/lib/session";
 
 export const FEATURE_LABELS: Record<string, string> = {
   reading: "Reading",
@@ -8,23 +9,24 @@ export const FEATURE_LABELS: Record<string, string> = {
   practice: "Practice",
   speak: "Speaking",
   interview: "Interview",
+  friend: "Friend chats",
 };
 
 export type DayMinutes = { date: string; byFeature: Record<string, number>; total: number };
 
 /** Totals + the last 30 days, for the Progress page. */
 export async function getProgressStats(today: string) {
-  const supabase = await createClient();
+  const db = await requireUserDb();
   const [log, finished, words, mistakes, phrases, dueWords] = await Promise.all([
-    supabase.from("practice_log").select("feature, date, minutes"),
-    supabase.from("reading_progress").select("id", { count: "exact", head: true }).eq("status", "finished"),
-    supabase.from("saved_words").select("id", { count: "exact", head: true }),
-    supabase.from("mistakes").select("id", { count: "exact", head: true }),
-    supabase.from("saved_phrases").select("id", { count: "exact", head: true }),
-    supabase.from("saved_words").select("id", { count: "exact", head: true }).lte("next_review_date", today),
+    db.practice_log.find({}, { projection: { _id: 0, feature: 1, date: 1, minutes: 1 } }).toArray(),
+    db.reading_progress.countDocuments({ status: "finished" }),
+    db.saved_words.countDocuments(),
+    db.mistakes.countDocuments(),
+    db.saved_phrases.countDocuments(),
+    db.saved_words.countDocuments({ next_review_date: { $lte: today } }),
   ]);
 
-  const rows = (log.data ?? []) as { feature: string; date: string; minutes: number }[];
+  const rows = log as unknown as { feature: string; date: string; minutes: number }[];
   const totals: Record<string, number> = {};
   for (const r of rows) totals[r.feature] = (totals[r.feature] ?? 0) + r.minutes;
 
@@ -60,11 +62,11 @@ export async function getProgressStats(today: string) {
     totalMinutes: Object.values(totals).reduce((s, n) => s + n, 0),
     days,
     activeDays: new Set(rows.filter((r) => r.minutes > 0).map((r) => r.date)).size,
-    booksFinished: finished.count ?? 0,
-    wordsSaved: words.count ?? 0,
-    wordsDue: dueWords.count ?? 0,
-    mistakes: mistakes.count ?? 0,
-    phrases: phrases.count ?? 0,
+    booksFinished: finished,
+    wordsSaved: words,
+    wordsDue: dueWords,
+    mistakes,
+    phrases,
   };
 }
 
@@ -80,24 +82,21 @@ export type SavedWord = {
   review_count: number;
 };
 
-const WORD_FIELDS = "id, word, meaning, example, phonetic, hindi, next_review_date, interval_days, review_count";
+const WORD_FIELDS = { word: 1, meaning: 1, example: 1, phonetic: 1, hindi: 1, next_review_date: 1, interval_days: 1, review_count: 1 };
 
 /** All my saved words (next review first). */
 export async function getAllWords(): Promise<SavedWord[]> {
-  const supabase = await createClient();
-  const { data } = await supabase.from("saved_words").select(WORD_FIELDS).order("next_review_date").limit(500);
-  return (data ?? []) as SavedWord[];
+  const db = await requireUserDb();
+  const docs = await db.saved_words.find({}, { projection: WORD_FIELDS, sort: { next_review_date: 1, _id: 1 }, limit: 500 }).toArray();
+  return outAll<SavedWord>(docs);
 }
 
 export async function getDueWords(today: string): Promise<SavedWord[]> {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("saved_words")
-    .select(WORD_FIELDS)
-    .lte("next_review_date", today)
-    .order("next_review_date")
-    .limit(30);
-  return (data ?? []) as SavedWord[];
+  const db = await requireUserDb();
+  const docs = await db.saved_words
+    .find({ next_review_date: { $lte: today } }, { projection: WORD_FIELDS, sort: { next_review_date: 1, _id: 1 }, limit: 30 })
+    .toArray();
+  return outAll<SavedWord>(docs);
 }
 
 export type MistakeRow = {
@@ -113,11 +112,9 @@ export type MistakeRow = {
 };
 
 export async function getMistakes(): Promise<MistakeRow[]> {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("mistakes")
-    .select("id, wrong, right, reason, type, source_feature, review_count, correct_count, created_at")
-    .order("created_at", { ascending: false })
-    .limit(500);
-  return (data ?? []) as MistakeRow[];
+  const db = await requireUserDb();
+  const docs = await db.mistakes
+    .find({}, { projection: { wrong: 1, right: 1, reason: 1, type: 1, source_feature: 1, review_count: 1, correct_count: 1, created_at: 1 }, sort: { created_at: -1 }, limit: 500 })
+    .toArray();
+  return outAll<MistakeRow>(docs);
 }

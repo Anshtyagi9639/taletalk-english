@@ -4,7 +4,8 @@ import { PageHeader } from "@/components/layout/page-header";
 import { BackToPractice } from "@/components/practice/back-to-practice";
 import { PhraseFinder } from "@/components/practice/phrase-finder";
 import { SavedPhrases, type SavedPhrase } from "@/components/practice/saved-phrases";
-import { createClient } from "@/lib/supabase/server";
+import { outAll } from "@/lib/db/scoped";
+import { requireUserDb } from "@/lib/session";
 
 export const metadata = { title: "Situation Phrases" };
 
@@ -28,11 +29,9 @@ export default function PhrasesPage() {
 
 /** Reads my phrases (login cookie → inside <Suspense>). */
 async function MyPhrases() {
-  const supabase = await createClient();
-  const { data } = await supabase
-    .from("saved_phrases")
-    .select("id, situation, phrase, usage_note")
-    .order("created_at", { ascending: false })
-    .limit(200);
-  return <SavedPhrases phrases={(data ?? []) as SavedPhrase[]} />;
+  const db = await requireUserDb();
+  const docs = await db.saved_phrases
+    .find({}, { projection: { situation: 1, phrase: 1, usage_note: 1 }, sort: { created_at: -1 }, limit: 200 })
+    .toArray();
+  return <SavedPhrases phrases={outAll<SavedPhrase>(docs).map((p) => ({ ...p, usage_note: p.usage_note ?? null }))} />;
 }

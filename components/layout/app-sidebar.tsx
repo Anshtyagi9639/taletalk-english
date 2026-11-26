@@ -12,7 +12,7 @@ import { clearOfflinePages } from "./sw-register";
 
 /** The menu in three groups: daily learning, practice tools, and you. */
 const GROUPS = [
-  { title: "Learn", hrefs: ["/", "/library", "/reader", "/talk"] },
+  { title: "Learn", hrefs: ["/", "/library", "/reader", "/talk", "/friend"] },
   { title: "Practise", hrefs: ["/practice", "/speak", "/interview"] },
   { title: "You", hrefs: ["/progress", "/settings"] },
 ];
