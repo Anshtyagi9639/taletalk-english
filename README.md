@@ -4,6 +4,7 @@ Learn English with stories, speaking and daily practice. A personal app.
 
 - Plan and rules: [CLAUDE.md](CLAUDE.md)
 - What is done: [PROGRESS.md](PROGRESS.md)
+- Windows setup, database diagnostics, Vercel + Atlas network options: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
 ## What you need
 - **Node.js 22 or newer** (24 LTS is best). Check with `node -v`.
@@ -30,6 +31,7 @@ npm run dev                  # open http://localhost:3000
 | `GROQ_STT_MODEL` | `whisper-large-v3-turbo` (speech-to-text for Speak and Interview) |
 | `MONGODB_URI` | Atlas → Connect → Drivers (a user with **readWrite on one database only**; server only) |
 | `MONGODB_DB_NAME` | The database name, e.g. `Taletalk` (collections + indexes are created by the app) |
+| `MONGODB_PROXY_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` | Optional, **Vercel only**: SOCKS5 proxy with a fixed IP so Atlas allows just that IP. All four or none; leave empty locally. See docs/DEPLOYMENT.md section 4 |
 | `BETTER_AUTH_SECRET` | Long random secret for login cookies (see `.env.example`; a different one on Vercel) |
 | `BETTER_AUTH_URL` | **Required on Vercel**: your production link, e.g. `https://taletalk-english.vercel.app` (only listed hosts may use login) |
 | `BETTER_AUTH_HOSTS` | Optional: extra exact hosts for login (custom domain, one Preview link). No wildcards |
@@ -70,6 +72,9 @@ MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-frien
 MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-watch.mjs    # Watch & Read (~5 small AI calls)
 node scripts/test-watch-unit.mjs                                                       # Watch & Read helpers (no server)
 node scripts/test-auth-hosts-unit.mjs                                                  # login host allowlist (no server)
+node scripts/test-db-errors.mjs [--live]                                               # database error categories + redaction
+node scripts/test-db-proxy.mjs [--live]                                                # SOCKS5 proxy settings + real connections via a local test proxy
+node scripts/db-diagnose.mjs                                                           # check YOUR database connection (no secrets printed)
 # scripts/test-auth-hosts.mjs: real origin (CSRF) checks on a simulated Vercel server (see the file header)
 ```
 

@@ -4,6 +4,7 @@ import { mongodbAdapter } from "better-auth/adapters/mongodb";
 import { nextCookies } from "better-auth/next-js";
 import type { MongoClient } from "mongodb";
 import { authHosts } from "@/lib/auth-hosts";
+import { classifyDbError, redactDbMessage } from "@/lib/db/errors";
 import { mongoClient, mongoEnv } from "@/lib/db/mongo";
 
 /**
@@ -63,6 +64,19 @@ function createAuth(client: MongoClient) {
       ipAddress: { ipAddressHeaders: ["x-forwarded-for"] },
     },
     telemetry: { enabled: false },
+    // Better Auth's own log lines go through the same redaction as ours (no hosts, IPs, credentials, stack traces).
+    logger: {
+      level: "warn",
+      log: (level, message, ...args) => {
+        const extra = args
+          .map((a) => (a instanceof Error || (a && typeof a === "object" && "message" in a) ? `${(a as Error).name ?? "Error"} category=${classifyDbError(a)} ${redactDbMessage(String((a as Error).message), process.env.MONGODB_URI?.trim())}` : ""))
+          .filter(Boolean)
+          .join(" ");
+        const line = `[auth] ${redactDbMessage(String(message), process.env.MONGODB_URI?.trim())}${extra ? ` — ${extra}` : ""}`;
+        if (level === "error") console.error(line);
+        else console.warn(line);
+      },
+    },
     plugins: [nextCookies()], // lets Server Actions set the login cookie
   });
 }

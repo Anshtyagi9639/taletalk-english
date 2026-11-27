@@ -1,6 +1,6 @@
 import { DatabaseZap } from "lucide-react";
 import { connection } from "next/server";
-import { mongoEnv, pingDb } from "@/lib/db/mongo";
+import { connectionMode, dbSetupProblem, mongoEnv, pingDb } from "@/lib/db/mongo";
 
 /**
  * Shows a clear message when the database is not set up or cannot be reached
@@ -8,6 +8,10 @@ import { mongoEnv, pingDb } from "@/lib/db/mongo";
  */
 export async function SetupNotice() {
   await connection(); // check at request time, never while building
+  if (connectionMode() === "invalid") {
+    // Names only (never values): e.g. "missing: MONGODB_PROXY_PASSWORD".
+    return <Notice title="Almost ready: the database proxy settings are not complete.">{dbSetupProblem()}. Then redeploy / restart the app.</Notice>;
+  }
   if (!mongoEnv()) {
     return (
       <Notice title="Almost ready: the database is not set up.">
