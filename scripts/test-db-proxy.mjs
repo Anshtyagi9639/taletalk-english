@@ -46,7 +46,7 @@ await test("no proxy variables → direct connection (local development unchange
   assert.deepEqual(P.proxyConfig({ MONGODB_PROXY_HOST: "  ", MONGODB_PROXY_PORT: "" }), { mode: "direct" });
 });
 await test("all four valid → proxy mode", () => {
-  assert.deepEqual(P.proxyConfig(FULL), { mode: "proxy", host: "203.0.113.10", port: 40123, username: "tt-proxy", password: "a-long-random-proxy-password-123" });
+  assert.deepEqual(P.proxyConfig(FULL), { mode: "proxy", host: "203.0.113.10", port: 40123, username: "tt-proxy", password: "a-long-random-proxy-password-123", tls: null, required: false });
   assert.equal(P.proxyConfig({ ...FULL, MONGODB_PROXY_HOST: "proxy.example.com" }).mode, "proxy");
   assert.equal(P.proxyConfig({ ...FULL, MONGODB_PROXY_HOST: "2001:db8::10" }).mode, "proxy");
 });

@@ -24,11 +24,12 @@ const ts = require("typescript");
 function load(file) {
   const src = readFileSync(new URL(`../${file}`, import.meta.url), "utf8");
   const mod = { exports: {} };
-  new Function("module", "exports", "require", ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText)(mod, mod.exports, require);
+  new Function("module", "exports", "require", ts.transpileModule(src, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } }).outputText)(mod, mod.exports, require);
   return mod.exports;
 }
 const { classifyDbError, DB_PROBLEM_HINT, hintFor, redactText } = load("lib/db/errors.ts");
 const { proxyConfig, proxyUriProblem } = load("lib/db/proxy-config.ts");
+const { startProxyBridge } = load("lib/db/proxy-bridge.ts");
 
 const env = { ...process.env };
 try {
@@ -81,7 +82,7 @@ async function main() {
       say(false, "1b proxy", uriProblem);
       return;
     }
-    say(true, "1b proxy", `SOCKS5 proxy mode: all four MONGODB_PROXY_* variables are set (port ${proxy.port}); TLS to Atlas is forced on`);
+    say(true, "1b proxy", `SOCKS5 proxy mode (${proxy.tls ? (proxy.tls.cert ? "TLS + client certificate" : "TLS") : "NO TLS — local tests only"}${proxy.required ? ", required" : ""}): all MONGODB_PROXY_* settings are valid (port ${proxy.port}); TLS to Atlas is forced on`);
   } else {
     say(null, "1b proxy", "no MONGODB_PROXY_* variables: direct connection (normal for local development)");
   }
@@ -102,7 +103,9 @@ async function main() {
     say(null, "2 DNS", `${targets.length} host(s) in the connection string (no SRV lookup)`);
   }
 
-  // 3. TCP (proxy mode: the proxy, then a SOCKS5 login + connection to one Atlas server) --------
+  // 3. TCP (proxy mode: the proxy, then TLS + SOCKS5 login + connection to one Atlas server, through
+  //    the SAME bridge the app uses: certificate checks, exact-Atlas-destination rules) --------------
+  let bridge = null;
   if (proxy.mode === "proxy") {
     const proxyOpen = await new Promise((resolve) => {
       const s = net.connect({ host: proxy.host, port: proxy.port });
@@ -116,20 +119,24 @@ async function main() {
     });
     say(proxyOpen, "3 proxy TCP", proxyOpen ? "the proxy accepts connections on its port" : `the proxy cannot be reached. ${DB_PROBLEM_HINT.proxy_unreachable}`);
     if (!proxyOpen) return;
+    const allowed = new Set(targets.filter((t) => t.port === 27017).map((t) => `${t.host.toLowerCase()}:27017`));
+    bridge = await startProxyBridge({ upstream: { host: proxy.host, port: proxy.port, tls: proxy.tls }, allowed });
     try {
       const { SocksClient } = require("socks");
       const t = targets[0];
       const { socket } = await SocksClient.createConnection({
-        proxy: { host: proxy.host, port: proxy.port, type: 5, userId: proxy.username, password: proxy.password },
+        proxy: { host: "127.0.0.1", port: bridge.port, type: 5, userId: proxy.username, password: proxy.password },
         command: "connect",
         destination: { host: t.host, port: t.port },
-        timeout: 8000,
+        timeout: 10000,
       });
       socket.destroy();
-      say(true, "3 proxy SOCKS5", "proxy login OK and the proxy reached an Atlas server on port 27017");
+      say(true, "3 proxy SOCKS5", `${proxy.tls ? `TLS to the proxy OK (certificate checked${proxy.tls.cert ? ", client certificate accepted" : ""}), ` : ""}proxy login OK, and the proxy reached an Atlas server on port 27017`);
     } catch (err) {
-      const problem = classifyDbError(err, { viaProxy: true });
-      say(false, "3 proxy SOCKS5", `${problem}: ${hintFor(problem, true)} (${safe(err.message)})`);
+      const fromBridge = bridge.lastProblem;
+      const problem = fromBridge?.category ?? classifyDbError(err, { viaProxy: true });
+      say(false, "3 proxy SOCKS5", `${problem}: ${fromBridge ? `${fromBridge.detail}. ` : ""}${hintFor(problem, true)}${fromBridge ? "" : ` (${safe(err.message)})`}`);
+      await bridge.close();
       return;
     }
   }
@@ -160,7 +167,7 @@ async function main() {
     serverSelectionTimeoutMS: viaProxy ? 10000 : 8000,
     connectTimeoutMS: viaProxy ? 10000 : 8000,
     appName: "taletalk-diagnose",
-    ...(viaProxy ? { proxyHost: proxy.host, proxyPort: proxy.port, proxyUsername: proxy.username, proxyPassword: proxy.password, tls: true } : {}),
+    ...(viaProxy ? { proxyHost: "127.0.0.1", proxyPort: bridge.port, proxyUsername: proxy.username, proxyPassword: proxy.password, tls: true } : {}),
   });
   try {
     const t = Date.now();
@@ -179,6 +186,7 @@ async function main() {
     say(false, "4 login + ping", `${problem}: ${hintFor(problem, viaProxy)} (${err.name ?? "Error"}: ${safe(err.message)})`);
   } finally {
     await client.close().catch(() => {});
+    await bridge?.close();
   }
 
   // Optional: this computer's public IP (what Atlas sees). Contacts api.ipify.org.

@@ -3,7 +3,7 @@ import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { connection } from "next/server";
 import { cache } from "react";
-import { authConfigured, getAuth } from "@/lib/auth";
+import { authConfigured, getAuthReady } from "@/lib/auth";
 import { DB_DOWN, DbError, isDbDown, logDbError } from "@/lib/db/mongo";
 import { userDbFor, type UserDb } from "@/lib/db/scoped";
 
@@ -18,7 +18,7 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
   await connection(); // the session check reads the clock: request time only
   if (!authConfigured()) return null;
   try {
-    const session = await getAuth().api.getSession({ headers: await headers() });
+    const session = await (await getAuthReady()).api.getSession({ headers: await headers() });
     return session ? { id: session.user.id, email: session.user.email } : null;
   } catch (err) {
     if (isDbDown(err)) {

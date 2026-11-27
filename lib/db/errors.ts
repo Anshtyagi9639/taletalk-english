@@ -18,7 +18,8 @@ export type DbProblem =
   | "proxy_config" // the MONGODB_PROXY_* settings are incomplete or invalid (nothing connects)
   | "proxy_unreachable" // the proxy itself cannot be reached (VM down, wrong host/port, firewall)
   | "proxy_auth_failed" // the proxy refused MONGODB_PROXY_USERNAME / MONGODB_PROXY_PASSWORD
-  | "proxy_refused" // the proxy's rules do not allow this destination
+  | "proxy_refused" // the proxy's rules (or our bridge) do not allow this destination
+  | "proxy_tls" // TLS to the proxy failed: certificate not signed by our CA, wrong name / IP, expired, not TLS
   | "unknown";
 
 /** What to check for each problem (safe to show in logs and the diagnostics script). */
@@ -31,10 +32,11 @@ export const DB_PROBLEM_HINT: Record<DbProblem, string> = {
   timeout: "No answer from Atlas. Check that the cluster is not paused, that port 27017 is not blocked, and that this IP is in Atlas → Network Access.",
   tls: "TLS failed. A proxy, VPN or antivirus may be intercepting secure connections.",
   connection_closed: "The database client was closed after an earlier failure; the next request reconnects. See the [db] line before this one for the real reason.",
-  proxy_config: "The MONGODB_PROXY_* settings are incomplete or invalid. Set all four (HOST, PORT, USERNAME, PASSWORD) or none.",
+  proxy_config: "Fix the MONGODB_PROXY_* settings named in this message. HOST, PORT, USERNAME and PASSWORD go together; on Vercel the proxy AND MONGODB_PROXY_TLS_CA are required (there is no direct fallback).",
   proxy_unreachable: "The SOCKS5 proxy cannot be reached. Check that the proxy VM is running, MONGODB_PROXY_HOST / MONGODB_PROXY_PORT, and the VM's firewall (ingress rule for the proxy port).",
   proxy_auth_failed: "The SOCKS5 proxy refused the login. Check MONGODB_PROXY_USERNAME / MONGODB_PROXY_PASSWORD and the user on the proxy VM.",
-  proxy_refused: "The SOCKS5 proxy does not allow this destination. Check the proxy's destination rules (your Atlas hosts, port 27017).",
+  proxy_refused: "The destination was refused (by the proxy's rules or the app's Atlas allowlist). Check the proxy's destination rules (your Atlas hosts, port 27017).",
+  proxy_tls: "TLS to the proxy failed. Check MONGODB_PROXY_TLS_CA (the CA that signed the proxy's certificate), MONGODB_PROXY_TLS_SERVERNAME, the certificate's dates, and that the proxy port is the TLS (stunnel) port.",
   unknown: "Unexpected database error. See the error type in the log line.",
 };
 

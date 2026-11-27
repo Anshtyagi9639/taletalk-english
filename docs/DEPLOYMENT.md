@@ -58,7 +58,8 @@ with all credentials, host names and IPs removed. The same rules run in `scripts
 | `proxy_config` | `MONGODB_PROXY_*` incomplete or invalid (nothing connects — never a silent direct fallback) | set all four or none; port 1-65535 |
 | `proxy_unreachable` | the SOCKS5 proxy cannot be reached | VM running? `MONGODB_PROXY_HOST` / `_PORT`; the VM's ingress rule |
 | `proxy_auth_failed` | the proxy refused the user / password | `MONGODB_PROXY_USERNAME` / `_PASSWORD`; the user on the VM |
-| `proxy_refused` | the proxy's rules do not allow the destination | the proxy's allowed destinations (your Atlas hosts, port 27017) |
+| `proxy_refused` | the proxy's rules (or the app's Atlas allowlist) do not allow the destination | the allowed destinations (your 3 Atlas hosts, port 27017) |
+| `proxy_tls` | TLS to the proxy failed (certificate not from your CA, wrong IP / name, expired, port not TLS) | `MONGODB_PROXY_TLS_CA`, `_SERVERNAME`, the certificate dates, stunnel's port |
 
 With the proxy, `network_blocked` means: the proxy reached Atlas, but Atlas refused — usually **the proxy's IP is not
 in Atlas Network Access**. Log lines then say `via=proxy`.
@@ -71,7 +72,7 @@ Tested: `auth_failed`, `dns`, `network_blocked` (refused port) and `timeout` wit
 
 Without proxy settings **the app connects directly from Vercel Functions to Atlas** (`lib/db/mongo.ts`): Better Auth,
 every page that shows your data, every Server Action and some API routes open a MongoDB connection from Vercel.
-**Chosen solution (implemented in the app): a SOCKS5 proxy on a free fixed-IP VM — see section 4.**
+**Chosen solution (implemented in the app): a TLS-wrapped SOCKS5 proxy on a free fixed-IP VM — see section 4.**
 
 Vercel Functions do **not** have a fixed outbound IP on any plan by default, and Vercel's **Static IPs** feature is
 only for **Pro and Enterprise** ($100/month per project + data transfer, and the IPs are shared with other Vercel
@@ -127,109 +128,277 @@ Sources: [Vercel Static IPs](https://vercel.com/docs/networking/static-ips) ·
 [Render dedicated IPs](https://render.com/docs/dedicated-ips) ·
 [Atlas Data API end-of-life](https://www.mongodb.com/docs/atlas/app-services/data-api/data-api-deprecation/)
 
-## 4. SOCKS5 proxy with a fixed IP (chosen; app support implemented)
+## 4. Fixed-IP proxy: Vercel → TLS → stunnel → Dante → Atlas (implemented in the app; infrastructure is manual)
 
 ```
-Browser ─HTTPS─▶ Vercel Hobby (Next.js) ─TLS to Atlas, tunnelled─▶ SOCKS5 proxy on a free VM (reserved IP) ─▶ Atlas M0
-                                                                                   Atlas Network Access: <reserved IP>/32 only
+Vercel function ─ driver ─SOCKS5─▶ bridge (127.0.0.1, same process)
+                                      │ TLS ≥1.2, proxy certificate checked against YOUR CA, optional client certificate
+                                      ▼
+                 free VM, reserved public IP:  stunnel (TLS port) ─▶ Dante SOCKS5 (127.0.0.1 only) ─▶ Atlas :27017
+                                                                     Atlas Network Access: <reserved IP>/32 only
 ```
+The database connection itself stays TLS-encrypted **end to end to Atlas** (normal Atlas certificate checks). The
+bridge exists because the MongoDB driver speaks SOCKS5 over plain TCP only (the `socks` package has no TLS), so
+without it the proxy user / password would cross the internet in clear text.
 
-**What the app does** (`lib/db/mongo.ts`, `lib/db/proxy-config.ts`):
-- All four `MONGODB_PROXY_HOST`, `MONGODB_PROXY_PORT`, `MONGODB_PROXY_USERNAME`, `MONGODB_PROXY_PASSWORD` set →
-  the one shared MongoDB client (also used by Better Auth) connects through the proxy. None set → direct (local dev).
-- Some set / invalid port or host → **no connection at all** (`proxy_config`): `/api/health` 503 `not_configured`,
-  login answers "not set up". It never silently falls back to a direct connection.
-- TLS to Atlas is forced on in proxy mode, and a `MONGODB_URI` with `tls=false` / invalid-certificate options is
-  refused. Tested: the proxy only ever sees TLS records — never the database password or MongoDB commands.
-- Values are never logged or shown (log redaction hides `*_PASSWORD`, `*_USERNAME`, `*_PROXY_HOST` values and IPs).
-- Needs the `socks` package (now a direct dependency).
+### What the app enforces (`lib/db/proxy-config.ts`, `lib/db/proxy-bridge.ts`, `lib/db/mongo.ts`)
+- **On Vercel the proxy is required** (`MONGODB_PROXY_MODE=auto`, the default): no `MONGODB_PROXY_*` → the app
+  refuses to connect (`category=proxy_config`, `/api/health` 503) — **never a direct fallback**.
+- **On Vercel TLS to the proxy is required**: no `MONGODB_PROXY_TLS_CA` → refused.
+- The proxy certificate must be signed by `MONGODB_PROXY_TLS_CA` and match `MONGODB_PROXY_TLS_SERVERNAME` (default
+  `MONGODB_PROXY_HOST`; an IP works — use an `IP:` subjectAltName); expired / not-yet-valid → refused; TLS ≥ 1.2.
+- Optional **mutual TLS**: `MONGODB_PROXY_TLS_CERT` + `MONGODB_PROXY_TLS_KEY` (both or none).
+- The TLS values are **really parsed** (Node `crypto`) before anything connects: a broken PEM / base64, a proxy
+  certificate given as the CA (no `CA:TRUE`), an **encrypted (passphrase) key**, or a certificate + key from
+  **different key pairs** → `category=proxy_config`, nothing connects, the process never crashes.
+  `MONGODB_PROXY_TLS_CA` may hold several CA certificates (needed for a CA rotation, see below).
+- Destinations: only **this cluster's exact Atlas servers** (looked up from the `mongodb+srv` DNS record) on
+  **port 27017**, sent as names; anything else (other hosts, other ports, IP addresses, other `*.mongodb.net`
+  clusters) is refused by the bridge before it reaches the proxy. An open proxy (no password asked) is refused.
+  The list is looked up again **every hour** in the background (a failed lookup keeps the old list and retries in
+  5 min), and at once after a refused destination (Atlas may have replaced a server).
+- Timeouts: 8 s to connect / TLS-handshake, 5 min idle; at most 64 bridge connections per server instance.
+  Backpressure in both directions: a slow reader holds the sender back (no unbounded memory per connection).
+- Logs: `category=proxy_tls | proxy_auth_failed | proxy_refused | proxy_unreachable | proxy_config` with a safe
+  reason ("the proxy's certificate is not signed by MONGODB_PROXY_TLS_CA", …); never hosts, IPs or secrets.
+- Locally (not Vercel) nothing changes: no proxy variables → direct connection.
 
-### Manual setup (you do this; nothing here was done for you)
+### Environment variables (Vercel → Settings → Environment Variables; never `NEXT_PUBLIC_`)
+| name | value |
+|---|---|
+| `MONGODB_PROXY_HOST` | the VM's **reserved public IP** |
+| `MONGODB_PROXY_PORT` | stunnel's TLS port (your choice, e.g. a random 40000-60000) |
+| `MONGODB_PROXY_USERNAME` / `MONGODB_PROXY_PASSWORD` | the Dante user / its long random password |
+| `MONGODB_PROXY_TLS_CA` | `ca.crt` (PEM, or its base64 on one line) |
+| `MONGODB_PROXY_TLS_CERT` / `MONGODB_PROXY_TLS_KEY` | `client.crt` / `client.key` (base64 recommended) — **secret** |
+| `MONGODB_PROXY_TLS_SERVERNAME` | optional (only if the proxy certificate is for a DNS name instead of the IP) |
+| `MONGODB_PROXY_MODE` | leave empty (`auto`). `off` = direct (only if Atlas allowed Vercel's IPs — it does not) |
 
-**A. The VM (Oracle Cloud Always Free, or any host with a fixed public IP)**
-1. Create an Always Free VM (Ubuntu) in a region close to your Atlas cluster and Vercel's function region
-   (Vercel's default is Washington DC, `iad1`). Note: Oracle may stop Always Free VMs that look idle (CPU under 20%
-   for 7 days) — keep an eye on `/api/health` and restart the VM if needed.
-2. Networking → IP Management → **Reserved Public IPs** → reserve one, and assign it to the VM
-   (Instance → Attached VNICs → IPv4 addresses → Edit → Reserved public IP). This is the IP Atlas will allow.
-3. SSH with a key only (no password logins). Turn on automatic security updates (`unattended-upgrades`).
+Base64 in PowerShell: `[Convert]::ToBase64String([IO.File]::ReadAllBytes("ca.crt"))`
 
-**B. The proxy (Dante)**
+### Free VM — honest limits (check the providers' current pages before relying on them)
+| provider | cost | stable IP | limits / risks |
+|---|---|---|---|
+| **Oracle Cloud Always Free** | ₹0 within the Always Free limits; a payment card is needed to sign up (verification) | **reserved public IP** (Oracle: no charge for reserved public IPs) | Ampere A1 capacity is often **"Out of host capacity"** in popular regions (the AMD micro shape is an alternative); your home region cannot be changed; **idle Always Free VMs may be stopped** (95th-percentile CPU under 20% for 7 days) — a tiny proxy looks idle; free limits can change; no guarantee of permanent free hosting |
+| Google Cloud e2-micro (free tier) | VM free in some US regions; only **1 GB outbound per month** free | external IP | all database traffic back to Vercel counts as outbound → likely to exceed the free 1 GB |
+
+Nothing here creates an IP for you: use the reserved IP your provider shows you.
+
+### Step by step (manual — nothing here was done for you)
+
+> **Verification status: PENDING.** Steps A–H below have **not** been run on a real VM, real Oracle networking,
+> real stunnel / Dante, real Vercel or a real Atlas user. The app code was tested only against local test
+> proxies (see "How it is tested"). Service names and package details differ between Ubuntu versions: check each
+> command's output; do not assume it worked.
+
+**A. VM.** Create an Always Free Ubuntu VM near your Atlas region and Vercel's function region (default
+Washington DC, `iad1`). Networking → IP Management → **Reserve** a public IP and attach it to the VM. SSH with a key
+only; `sudo apt install -y unattended-upgrades`.
+
+**B. Certificates — on YOUR PC** (Git Bash: prefix with `MSYS_NO_PATHCONV=1`; or WSL). Keep `ca.key` offline, never upload it.
 ```bash
-sudo apt update && sudo apt install -y dante-server
-# A system user ONLY for the proxy (no shell, no home). Use a long random password (e.g. 32+ characters).
-sudo useradd --no-create-home --shell /usr/sbin/nologin taletalk-proxy
-sudo passwd taletalk-proxy
-# Your 3 Atlas server names (needed below):
-nslookup -type=SRV _mongodb._tcp.<your-cluster>.mongodb.net
-ip -br addr          # the network interface name (e.g. ens3) for "external:"
+# Your private CA (10 years):
+openssl req -x509 -newkey rsa:3072 -nodes -keyout ca.key -out ca.crt -days 3650 -subj "/CN=TaleTalk Proxy CA" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+# The proxy's certificate for its reserved IP (renew yearly):
+openssl req -newkey rsa:2048 -nodes -keyout proxy.key -out proxy.csr -subj "/CN=taletalk-proxy"
+printf "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:<RESERVED_IP>\n" > proxy.ext
+openssl x509 -req -in proxy.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out proxy.crt -days 397 -extfile proxy.ext
+# The client certificate for Vercel (mutual TLS):
+openssl req -newkey rsa:2048 -nodes -keyout client.key -out client.csr -subj "/CN=taletalk-vercel"
+printf "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=clientAuth\n" > client.ext
+openssl x509 -req -in client.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out client.crt -days 397 -extfile client.ext
 ```
-`/etc/danted.conf` (pick your own high port, e.g. a random number between 40000 and 60000):
+Copy to the VM: `proxy.crt`, `proxy.key`, `ca.crt`. Give Vercel: `ca.crt`, `client.crt`, `client.key`.
+
+Keys must stay **unencrypted** for the app (`-nodes` above); if yours has a passphrase:
+`openssl pkey -in client.key -out client-plain.key` (the app refuses encrypted keys with a clear message).
+
+**C. Dante — localhost only** (`sudo apt install -y dante-server`).
+
+*Login (how Dante checks the password).* `socksmethod: username` checks the user name + password against the VM's
+**system accounts** (`/etc/passwd` + `/etc/shadow`; that is why `user.privileged: root` is needed). Make a login-less
+account just for the proxy, with a long random password (1-255 bytes; RFC 1929):
+```bash
+sudo useradd --no-create-home --shell /usr/sbin/nologin taletalk-proxy
+openssl rand -base64 32          # → the proxy password (put it ONLY in MONGODB_PROXY_PASSWORD)
+sudo passwd taletalk-proxy        # paste it twice
+```
+Alternative with **PAM** (only if you need PAM rules): use `socksmethod: pam.username` in both places below, add
+`pam.servicename: sockd`, and create `/etc/pam.d/sockd` with `auth required pam_unix.so` and
+`account required pam_unix.so`. Do not mix the two methods. SSH stays key-only (`PasswordAuthentication no` in
+`/etc/ssh/sshd_config`), so the proxy password cannot be used for SSH (the account has no shell anyway).
+
+Your 3 Atlas servers: `nslookup -type=SRV _mongodb._tcp.<your-cluster>.mongodb.net`. `/etc/danted.conf`:
 ```
 logoutput: syslog
-internal: 0.0.0.0 port = <PROXY_PORT>
-external: <INTERFACE>
+internal: 127.0.0.1 port = 1080
+external: <INTERFACE>          # ip -br addr
 clientmethod: none
 socksmethod: username
 user.privileged: root
 user.unprivileged: nobody
-
-# Who may talk to the proxy: anyone with the proxy user + password (Vercel's IPs change all the time).
-client pass { from: 0.0.0.0/0 to: 0.0.0.0/0  log: error }
-
-# Where the proxy may go: ONLY your three Atlas servers, port 27017. Everything else is blocked.
-socks pass { from: 0.0.0.0/0 to: <atlas-server-1> port = 27017  command: connect  socksmethod: username  log: error connect }
-socks pass { from: 0.0.0.0/0 to: <atlas-server-2> port = 27017  command: connect  socksmethod: username  log: error connect }
-socks pass { from: 0.0.0.0/0 to: <atlas-server-3> port = 27017  command: connect  socksmethod: username  log: error connect }
+timeout.negotiate: 30
+timeout.io: 600
+client pass { from: 127.0.0.1/32 to: 0.0.0.0/0  log: error }
+socks pass  { from: 127.0.0.1/32 to: <atlas-server-1> port = 27017  command: connect  socksmethod: username  log: error connect }
+socks pass  { from: 127.0.0.1/32 to: <atlas-server-2> port = 27017  command: connect  socksmethod: username  log: error connect }
+socks pass  { from: 127.0.0.1/32 to: <atlas-server-3> port = 27017  command: connect  socksmethod: username  log: error connect }
 socks block { from: 0.0.0.0/0 to: 0.0.0.0/0  log: connect error }
 ```
+Dante only listens on 127.0.0.1, so only stunnel (after TLS + client certificate) can reach it.
 ```bash
-sudo systemctl enable --now danted && sudo systemctl status danted
+sudo systemctl enable --now danted && sudo systemctl restart danted
+sudo ss -ltnp | grep 1080        # must show 127.0.0.1:1080 ONLY (never 0.0.0.0:1080)
 ```
-> **Decision for you:** the `client pass from: 0.0.0.0/0` line (and the cloud firewall rule for the proxy port, step C)
-> lets any IP *try* to log in to the **proxy** — needed because Vercel's IPs are not fixed. It is **not** the Atlas
-> allowlist (Atlas stays at one `/32`). The proxy is protected by its password, and it only connects to your three
-> Atlas servers; a stolen proxy password still does not give database access without the database user and password.
+If Atlas ever changes the server names (Atlas emails you, or the app logs `proxy_refused`), update the three
+`socks pass` lines and `sudo systemctl restart danted`. Dante resolves the names on the VM.
 
-**C. Firewall on the VM**
-- Oracle VCN → Security List (ingress): TCP `<PROXY_PORT>` (see the note above) and TCP 22 **from your own IP only**.
-- Oracle's Ubuntu images also have their own iptables rules: allow the port there too, and limit connections, e.g.
-  ```bash
-  sudo iptables -I INPUT 6 -p tcp --dport <PROXY_PORT> -m connlimit --connlimit-above 100 -j DROP
-  sudo iptables -I INPUT 7 -p tcp --dport <PROXY_PORT> -j ACCEPT
-  sudo netfilter-persistent save
-  ```
-- Optional: fail2ban on the Dante authentication failures in syslog.
+**D. stunnel — the only public port** (`sudo apt install -y stunnel4`). Files and permissions (stunnel re-reads the
+key after it drops root on a reload, so its group must be able to read it):
+```bash
+sudo install -m 644 -o root -g root     proxy.crt ca.crt /etc/stunnel/
+sudo install -m 640 -o root -g stunnel4 proxy.key        /etc/stunnel/
+sudo install -m 644 -o root -g root     ca.crl           /etc/stunnel/   # from "Revocation" below (make it first)
+```
+`/etc/stunnel/taletalk.conf`:
+```
+setuid = stunnel4
+setgid = stunnel4
+pid    = /run/stunnel4/taletalk.pid
 
-**D. Atlas (Security)**
-1. **Database Access**: a dedicated user with **only `readWrite` on `Taletalk`** (not Atlas admin); put it in `MONGODB_URI`.
-2. **Network Access**: add `<reserved IP>/32` ("Vercel proxy"). Keep your home IP `/32` for local development.
-   Never `0.0.0.0/0`.
+[taletalk-socks]
+accept  = 0.0.0.0:<PROXY_PORT>
+connect = 127.0.0.1:1080
+cert    = /etc/stunnel/proxy.crt
+key     = /etc/stunnel/proxy.key
+CAfile  = /etc/stunnel/ca.crt
+CRLfile = /etc/stunnel/ca.crl
+verifyChain = yes
+requireCert = yes
+sslVersionMin = TLSv1.2
+TIMEOUTidle = 600
+```
+*Service.* The unit name depends on the Ubuntu / stunnel package version — check which one you have:
+```bash
+systemctl list-unit-files 'stunnel*'
+# a) "stunnel@.service" listed  → one instance per file:  sudo systemctl enable --now stunnel@taletalk
+# b) only "stunnel4.service"    → starts every /etc/stunnel/*.conf:  sudo systemctl enable --now stunnel4
+#    (very old releases: also set ENABLED=1 in /etc/default/stunnel4)
+sudo systemctl status stunnel@taletalk   # or: stunnel4   → must be "active (running)"
+sudo ss -ltnp | grep <PROXY_PORT>        # stunnel on 0.0.0.0:<PROXY_PORT>
+sudo journalctl -u stunnel@taletalk -n 50   # (or -u stunnel4) errors such as "CRL has expired" show here
+```
+Fail-closed check: `sudo systemctl stop danted` → the app must log `category=…` and `/api/health` must answer 503
+(never a direct connection); start it again. Same with stunnel stopped (port closed → `proxy_unreachable`).
+> Vercel's IPs change, so the stunnel port must accept connections from any source IP. Only clients with a
+> certificate signed by your CA pass TLS, then Dante wants its password, then only your 3 Atlas servers are reachable.
+> This is the proxy's listener — **the Atlas allowlist stays one `/32`**.
 
-**E. Test the proxy from your PC before Vercel** (values only in this PowerShell window, not in `.env.local`):
+**E. Firewall (two layers).**
+1. Oracle VCN → Security List (or a Network Security Group) ingress rules: TCP `<PROXY_PORT>` from `0.0.0.0/0`
+   (Vercel's IPs change; TLS + client certificate + password protect it), TCP 22 **from your own IP `/32` only**.
+   Nothing else (no 1080).
+2. On the VM (Oracle's Ubuntu images use iptables with a final `REJECT` rule in `INPUT`; do **not** also enable
+   `ufw`, the two fight each other):
+```bash
+sudo apt install -y iptables-persistent        # (often already installed; it provides netfilter-persistent)
+sudo iptables -L INPUT -n --line-numbers       # note the line number N of "REJECT all … icmp-host-prohibited"
+# Insert BEFORE that line (N): first the connection limit, then the accept rule.
+sudo iptables -I INPUT N   -p tcp --dport <PROXY_PORT> -m conntrack --ctstate NEW -m connlimit --connlimit-above 300 -j REJECT --reject-with tcp-reset
+sudo iptables -I INPUT N+1 -p tcp --dport <PROXY_PORT> -m conntrack --ctstate NEW -j ACCEPT
+sudo iptables -L INPUT -n --line-numbers       # both new lines are ABOVE the REJECT line; no rule for 1080
+sudo netfilter-persistent save                 # writes /etc/iptables/rules.v4 (survives a reboot)
+sudo reboot                                    # then check again:
+sudo iptables -L INPUT -n --line-numbers && sudo ss -ltnp | grep -E '1080|<PROXY_PORT>'
+```
+From your PC (PowerShell): `Test-NetConnection <RESERVED_IP> -Port <PROXY_PORT>` → `TcpTestSucceeded : True`;
+`Test-NetConnection <RESERVED_IP> -Port 1080` → `False` (must stay closed).
+Open-relay check from your PC: a SOCKS5 request **without** the client certificate must fail at TLS, and with the
+certificate but to `example.com:443` must be refused by Dante.
+
+**F. Atlas (least privilege).** Database Access:
+- the **app user**: **only `readWrite` on `Taletalk`** → `MONGODB_URI` (Vercel + `.env.local`);
+- a separate **test user** (only for the local test scripts): `readWrite` + `dbAdmin` on **`taletalk_test` only**
+  → `MONGODB_TEST_URI` in `.env.local` (never on Vercel). The tests delete `taletalk_test`, so they never use the
+  app user (which cannot do that).
+
+Delete the old `atlasAdmin` user afterwards. Network Access → `<reserved IP>/32` (+ your home IP `/32` for local
+work). Never `0.0.0.0/0`.
+
+**G. Test from your PC first** (values only in this PowerShell window; not in `.env.local`):
 ```powershell
-$env:MONGODB_PROXY_HOST="<reserved IP>"; $env:MONGODB_PROXY_PORT="<PROXY_PORT>"
+$env:VERCEL="1"   # use Vercel's rules (proxy + TLS required)
+$env:MONGODB_PROXY_HOST="<RESERVED_IP>"; $env:MONGODB_PROXY_PORT="<PROXY_PORT>"
 $env:MONGODB_PROXY_USERNAME="taletalk-proxy"; $env:MONGODB_PROXY_PASSWORD="<proxy password>"
-node scripts/db-diagnose.mjs        # step 3 "proxy SOCKS5" and step 4 must PASS (Atlas sees the proxy's IP)
-Remove-Item Env:MONGODB_PROXY_*     # back to direct mode
+$env:MONGODB_PROXY_TLS_CA=[Convert]::ToBase64String([IO.File]::ReadAllBytes("ca.crt"))
+$env:MONGODB_PROXY_TLS_CERT=[Convert]::ToBase64String([IO.File]::ReadAllBytes("client.crt"))
+$env:MONGODB_PROXY_TLS_KEY=[Convert]::ToBase64String([IO.File]::ReadAllBytes("client.key"))
+node scripts/db-diagnose.mjs     # all steps must PASS, including 5 (readWrite only)
+Remove-Item Env:VERCEL, Env:MONGODB_PROXY_*
 ```
 
-**F. Vercel → Settings → Environment Variables** (Production + Preview; never `NEXT_PUBLIC_`):
-`MONGODB_PROXY_HOST`, `MONGODB_PROXY_PORT`, `MONGODB_PROXY_USERNAME`, `MONGODB_PROXY_PASSWORD`, the new `MONGODB_URI`
-(readWrite user), plus `BETTER_AUTH_URL` etc. Deploy a **Preview** first: `/api/health` must be `{"ok":true,…}`
-and Vercel → Logs must show no `category=` lines. Then promote to Production.
+**H. Vercel.** Add the variables above (Production + Preview) and the new `MONGODB_URI`. Deploy a **Preview**:
+`/api/health` must return `{"ok":true,…}` and the logs must show no `category=` lines. Then Production.
 
-**Rollback:** remove the four `MONGODB_PROXY_*` variables in Vercel and redeploy (direct mode; that needs Atlas to
-allow Vercel's IPs, so with a restricted list the app is offline until the proxy is back). Keep the VM until stable.
+**Rollback:** remove the proxy variables → the app stops connecting on Vercel (fail closed, by design). To run
+without the proxy you would have to set `MONGODB_PROXY_MODE=off` **and** allow Vercel's IPs in Atlas — not recommended.
 
-### How it is tested (`node scripts/test-db-proxy.mjs --live`)
-A local test proxy (`scripts/socks5-test-proxy.mjs`, 127.0.0.1 only) with the real driver and the real cluster:
-success, end-to-end TLS (the proxy only sees TLS records), wrong proxy password → `proxy_auth_failed`, unreachable
-proxy → `proxy_unreachable`, destination not allowed → `proxy_refused`, proxy cannot reach Atlas → `network_blocked`,
-wrong database password through the proxy → `auth_failed`; plus the settings rules (missing / invalid values).
-The whole app was also run through the local test proxy (`scripts/test-e2e.mjs`: 44/44).
-**Not tested:** a real VM, Dante, Oracle networking and Vercel → VM latency (they do not exist yet).
+**Renewal and rotation** (all on your PC with `ca.key`; put reminders in your calendar):
+- *Proxy certificate* (`proxy.crt`, 397 days; expired → app logs `category=proxy_tls` "has expired"): make a new one
+  with step B (same CA), copy `proxy.crt` + `proxy.key` to the VM (permissions as in D), restart stunnel. Nothing
+  changes on Vercel.
+- *Client certificate* (`client.crt`, 397 days) — no downtime: make a new client certificate (step B) → put it in
+  `MONGODB_PROXY_TLS_CERT` / `_KEY` on Vercel → redeploy → check `/api/health` → then **revoke the old one** (below).
+- *CA* (every few years, or **at once if `ca.key` may have leaked**): make a new CA and new proxy + client
+  certificates. Put **both** CA certificates in `MONGODB_PROXY_TLS_CA` (old + new PEM blocks in one value) and in
+  stunnel's `CAfile`, deploy, switch the proxy and client certificates to the new ones, then remove the old CA from
+  both places.
+
+**Revocation (client certificates).** stunnel refuses revoked client certificates via `CRLfile`. One-time setup in
+the folder with `ca.key` (`ca.cnf`):
+```
+[ ca ]
+default_ca = taletalk
+[ taletalk ]
+database         = ./index.txt
+crlnumber        = ./crlnumber
+default_md       = sha256
+default_crl_days = 397
+```
+```bash
+touch index.txt && echo 1000 > crlnumber
+openssl ca -config ca.cnf -keyfile ca.key -cert ca.crt -gencrl -out ca.crl          # an empty CRL (needed by stunnel)
+# To revoke a client certificate (e.g. a leaked client.key, or the old one after a rotation):
+openssl ca -config ca.cnf -keyfile ca.key -cert ca.crt -revoke old-client.crt
+openssl ca -config ca.cnf -keyfile ca.key -cert ca.crt -gencrl -out ca.crl
+openssl crl -in ca.crl -noout -text | grep -A1 "Serial"                              # the revoked serial is listed
+```
+Copy `ca.crl` to `/etc/stunnel/` and restart stunnel. **The CRL itself expires** (`default_crl_days`): make a new
+one (`-gencrl`) at least yearly, or stunnel refuses **every** client ("CRL has expired") — fail closed.
+The app has no CRL for the **proxy's** certificate: if `proxy.key` leaks, rotate the CA (above).
+*Verification of the CRL on a real stunnel is pending: after setup, revoke a test client certificate and check that
+it is refused while the current one still works.*
+
+### How it is tested
+- `node scripts/test-db-proxy-tls.mjs --live` (needs `openssl`; makes throwaway certificates in a temp folder):
+  Vercel policy (no proxy / no TLS → refused), TLS with your CA (IP and DNS-name certificates), **wrong CA, wrong
+  name, expired certificate, plain port instead of TLS** → refused, **mutual TLS** (accepted / missing / wrong CA),
+  wrong SOCKS5 password, **destination rules** (only the exact Atlas servers on 27017), open proxy refused,
+  unreachable proxy, TLS timeout, wrong database password reaches Atlas → `auth_failed`.
+  Without `--live` (no Atlas): TLS material checks (broken PEM, leaf certificate as CA, **encrypted key**,
+  **certificate / key mismatch**) → safe `proxy_config`, no crash; SOCKS5 method reply split over two TCP chunks;
+  connect timer cleared on early hang-up; allowlist refresh; **64 MB in each direction with a paused reader → under
+  1 MB held** (a control run with backpressure switched off holds all 64 MB, so the test really detects it).
+- The whole app through a local mutual-TLS test proxy: `scripts/test-e2e.mjs`; simulated Vercel servers:
+  TLS proxy → `/api/health` 200; no proxy → 503 `not_configured`; wrong CA → 503 with `category=proxy_tls`.
+- Destructive test scripts (`test-e2e`, `test-friend`, `test-watch`, `test-auth-hosts`) need `MONGODB_TEST_URI`
+  (the test user from step F) and a `*_test` database; start the app under test with
+  `MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test`.
+- **Not tested (pending):** the real VM, stunnel (incl. `CRLfile`, service names), Dante (incl. PAM), Oracle
+  networking and iptables persistence, Vercel → VM latency, the real Atlas users, certificate renewal on a real host.
 
 Sources: [MongoDB Node.js driver: SOCKS5 proxy](https://www.mongodb.com/docs/drivers/node/current/security/socks/) ·
 [Oracle Always Free resources](https://docs.oracle.com/iaas/Content/FreeTier/resourceref.htm) ·
-[Oracle public IP addresses](https://docs.oracle.com/iaas/Content/Network/Tasks/managingpublicIPs.htm)
+[Oracle public IP addresses](https://docs.oracle.com/iaas/Content/Network/Tasks/managingpublicIPs.htm) ·
+[Google Cloud free tier](https://cloud.google.com/free/docs/compute-getting-started)

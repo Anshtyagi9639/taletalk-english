@@ -12,7 +12,9 @@
  * mode: "normal" | "refuse-target" (answers "connection refused" for every destination).
  * stats: connects, granted, refused, authFailures, and `firstClientBytes` (to check that only TLS passes).
  */
+import { readFileSync } from "node:fs";
 import net from "node:net";
+import tls from "node:tls";
 import { pathToFileURL } from "node:url";
 
 const defaultAllow = (host, port) => port === 27017 && /^[a-z0-9-]+(\.[a-z0-9-]+)*\.mongodb\.net$/i.test(host);
@@ -131,7 +133,50 @@ export function createSocks5Proxy({ username, password, allow = defaultAllow, mo
   });
 }
 
+/**
+ * A TLS front for the test proxy (like stunnel on the real VM): TLS on 127.0.0.1:<port> → plain SOCKS5 on targetPort.
+ * requireClientCert: only clients with a certificate signed by `clientCa` may connect (mutual TLS).
+ */
+export function createTlsFront({ cert, key, clientCa = null, requireClientCert = false, targetPort, port = 0 }) {
+  const stats = { connections: 0, tlsErrors: 0 };
+  const sockets = new Set();
+  const server = tls.createServer(
+    { cert, key, minVersion: "TLSv1.2", ...(requireClientCert ? { ca: clientCa, requestCert: true, rejectUnauthorized: true } : {}) },
+    (client) => {
+      stats.connections++;
+      sockets.add(client);
+      const up = net.connect(targetPort, "127.0.0.1");
+      sockets.add(up);
+      client.pipe(up);
+      up.pipe(client);
+      const done = () => {
+        client.destroy();
+        up.destroy();
+      };
+      client.on("error", done);
+      up.on("error", done);
+      client.on("close", done);
+      up.on("close", done);
+    },
+  );
+  server.on("tlsClientError", () => stats.tlsErrors++);
+  return new Promise((resolve) => {
+    server.listen(port, "127.0.0.1", () =>
+      resolve({
+        port: server.address().port,
+        stats,
+        close: () =>
+          new Promise((r) => {
+            for (const s of sockets) s.destroy();
+            server.close(() => r());
+          }),
+      }),
+    );
+  });
+}
+
 // Command-line use (for running the whole app through the proxy in tests).
+// Optional TLS front: SOCKS_TLS_CERT + SOCKS_TLS_KEY (files), SOCKS_TLS_PORT, SOCKS_TLS_CLIENT_CA (→ mutual TLS).
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const username = process.env.SOCKS_USER;
   const password = process.env.SOCKS_PASS;
@@ -141,6 +186,19 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   }
   const p = await createSocks5Proxy({ username, password, port: Number(process.env.SOCKS_PORT || 11080) });
   console.log(`test SOCKS5 proxy on 127.0.0.1:${p.port} (destinations: *.mongodb.net:27017 only)`);
+  if (process.env.SOCKS_TLS_CERT && process.env.SOCKS_TLS_KEY) {
+    const clientCa = process.env.SOCKS_TLS_CLIENT_CA ? readFileSync(process.env.SOCKS_TLS_CLIENT_CA) : null;
+    const front = await createTlsFront({
+      cert: readFileSync(process.env.SOCKS_TLS_CERT),
+      key: readFileSync(process.env.SOCKS_TLS_KEY),
+      clientCa,
+      requireClientCert: Boolean(clientCa),
+      targetPort: p.port,
+      port: Number(process.env.SOCKS_TLS_PORT || 0),
+    });
+    console.log(`TLS front on 127.0.0.1:${front.port}${clientCa ? " (client certificate required)" : ""} → SOCKS5`);
+    setInterval(() => console.log(`[tls] connections=${front.stats.connections} tlsErrors=${front.stats.tlsErrors}`), 30_000).unref?.();
+  }
   setInterval(() => console.log(`[proxy] connects=${p.stats.connects} granted=${p.stats.granted} notAllowed=${p.stats.notAllowed} authFailures=${p.stats.authFailures}`), 30_000).unref?.();
   process.on("SIGINT", () => p.close().then(() => process.exit(0)));
 }

@@ -5,7 +5,7 @@ import { nextCookies } from "better-auth/next-js";
 import type { MongoClient } from "mongodb";
 import { authHosts } from "@/lib/auth-hosts";
 import { classifyDbError, redactDbMessage } from "@/lib/db/errors";
-import { mongoClient, mongoEnv } from "@/lib/db/mongo";
+import { mongoClient, mongoEnv, prepareDb } from "@/lib/db/mongo";
 
 /**
  * Login (email + password) with Better Auth, stored in MongoDB.
@@ -93,6 +93,12 @@ export function getAuth(): Auth {
     byClient.set(client, auth);
   }
   return auth;
+}
+
+/** Better Auth, after the database connection (and the proxy bridge, in proxy mode) is ready. Use this one. */
+export async function getAuthReady(): Promise<Auth> {
+  await prepareDb();
+  return getAuth();
 }
 
 /** True when the login settings are present (the login page explains what is missing). */

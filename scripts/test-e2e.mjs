@@ -3,7 +3,7 @@
  * End-to-end tests for login + MongoDB (runs against a running app).
  *
  *   1. npm run build
- *   2. MONGODB_DB_NAME=taletalk_test PORT=3002 npm start        (a SEPARATE test database!)
+ *   2. MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test PORT=3002 npm start        (a SEPARATE test database!)
  *   3. MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-e2e.mjs
  *      Optional: BASE_DOWN=http://localhost:3003 → an app started with an unreachable MONGODB_URI
  *      Optional: AI=1 → also test Talk (2 small OpenAI requests)
@@ -13,6 +13,7 @@
  */
 import { readFileSync } from "node:fs";
 import { MongoClient } from "mongodb";
+import { testDbUri } from "./test-db-uri.mjs";
 import { chromium } from "playwright";
 import { makeDocx, makePdf, STORY } from "./test-e2e-files.mjs";
 
@@ -38,6 +39,7 @@ if (!/_test$/.test(DB_NAME)) {
   console.error(`Refusing to run: MONGODB_DB_NAME must end with "_test" (got "${DB_NAME}").`);
   process.exit(1);
 }
+const TEST_URI = testDbUri(env); // separate test-only user (never the app's MONGODB_URI)
 
 // ---------------------------------------------------------------------------
 const results = [];
@@ -61,7 +63,7 @@ async function api(path, body, cookie = "", base = BASE, ip = IP) {
 const get = (path, cookie = "") => fetch(`${BASE}${path}`, { redirect: "manual", headers: cookie ? { Cookie: cookie } : {} });
 
 // ---------------------------------------------------------------------------
-const mongo = new MongoClient(env.MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
+const mongo = new MongoClient(TEST_URI, { serverSelectionTimeoutMS: 10_000 });
 const run = Date.now().toString(36);
 const A = { email: `a.${run}@example.test`, password: `Pass-${run}-A!x` };
 const B = { email: `b.${run}@example.test`, password: `Pass-${run}-B!x` };
@@ -266,7 +268,7 @@ async function main() {
 }
 
 main()
-  .catch((err) => check("test run finished without crashing", false, String(err?.message ?? err).replaceAll(env.MONGODB_URI, "<uri>").slice(0, 300)))
+  .catch((err) => check("test run finished without crashing", false, String(err?.message ?? err).replaceAll(TEST_URI, "<uri>").slice(0, 300)))
   .finally(async () => {
     try {
       await mongo.db(DB_NAME).dropDatabase(); // only ever a *_test database (checked at the top)

@@ -40,3 +40,12 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# TLS certificates, keys and CRLs for the database proxy (docs/DEPLOYMENT.md section 4): never commit
+*.pem
+*.key
+*.crt
+*.csr
+*.crl
+*.p12
+*.pfx

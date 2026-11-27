@@ -2,7 +2,7 @@
 /**
  * Browser tests for Watch & Read against a running app (uses 4-5 small OpenAI requests).
  *
- *   MONGODB_DB_NAME=taletalk_test npx next start -p 3002
+ *   MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test npx next start -p 3002
  *   MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-watch.mjs
  *
  * The YouTube player script is replaced by a small FAKE (so the tests do not depend on YouTube's network):
@@ -11,6 +11,7 @@
  */
 import { readFileSync } from "node:fs";
 import { MongoClient } from "mongodb";
+import { testDbUri } from "./test-db-uri.mjs";
 import { chromium } from "playwright";
 
 const BASE = process.env.BASE || "http://localhost:3002";
@@ -28,6 +29,7 @@ if (!/_test$/.test(DB_NAME)) {
   console.error(`Refusing to run: MONGODB_DB_NAME must end with "_test" (got "${DB_NAME}").`);
   process.exit(1);
 }
+const TEST_URI = testDbUri(env); // separate test-only user (never the app's MONGODB_URI)
 
 const results = [];
 function check(name, ok, detail = "") {
@@ -105,7 +107,7 @@ async function upload(page, name, text) {
   await page.getByLabel("Transcript file").setInputFiles({ name, mimeType: "text/plain", buffer: Buffer.from(text) });
 }
 
-const mongo = new MongoClient(env.MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
+const mongo = new MongoClient(TEST_URI, { serverSelectionTimeoutMS: 10_000 });
 const A = { email: `wa.${run}@example.test`, password: `Pass-${run}-wa!` };
 const B = { email: `wb.${run}@example.test`, password: `Pass-${run}-wb!` };
 

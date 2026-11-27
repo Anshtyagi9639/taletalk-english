@@ -1,6 +1,6 @@
 import { toNextJsHandler } from "better-auth/next-js";
 import { NextResponse } from "next/server";
-import { authConfigured, getAuth } from "@/lib/auth";
+import { authConfigured, getAuthReady } from "@/lib/auth";
 import { isDbDown, logDbError, pingDb } from "@/lib/db/mongo";
 
 /**
@@ -12,7 +12,7 @@ async function handler(request: Request) {
   // Missing settings (database, secret or login host): a clear answer instead of a crash.
   if (!authConfigured()) return NextResponse.json({ code: "AUTH_NOT_CONFIGURED", message: "Login is not set up" }, { status: 503 });
   try {
-    const response = await getAuth().handler(request);
+    const response = await (await getAuthReady()).handler(request);
     if (response.status >= 500 && !(await pingDb()).ok) return dbDown();
     return response;
   } catch (err) {

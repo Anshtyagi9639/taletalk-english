@@ -2,7 +2,7 @@
 /**
  * Tests for "Talk to a Friend" against a running app (uses about 10 small OpenAI requests).
  *
- *   MONGODB_DB_NAME=taletalk_test npx next start -p 3002
+ *   MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test npx next start -p 3002
  *   MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-friend.mjs
  *
  * Voice: the browser in this test has no real microphone or speaker, so a FAKE speech engine is
@@ -12,6 +12,7 @@
  */
 import { readFileSync } from "node:fs";
 import { MongoClient } from "mongodb";
+import { testDbUri } from "./test-db-uri.mjs";
 import { chromium } from "playwright";
 
 const BASE = process.env.BASE || "http://localhost:3002";
@@ -29,6 +30,7 @@ if (!/_test$/.test(DB_NAME)) {
   console.error(`Refusing to run: MONGODB_DB_NAME must end with "_test" (got "${DB_NAME}").`);
   process.exit(1);
 }
+const TEST_URI = testDbUri(env); // separate test-only user (never the app's MONGODB_URI)
 
 const results = [];
 function check(name, ok, detail = "") {
@@ -109,7 +111,7 @@ async function waitMessages(db, id, n, seconds = 90) {
   return doc;
 }
 
-const mongo = new MongoClient(env.MONGODB_URI, { serverSelectionTimeoutMS: 10_000 });
+const mongo = new MongoClient(TEST_URI, { serverSelectionTimeoutMS: 10_000 });
 const A = { email: `fa.${run}@example.test`, password: `Pass-${run}-fa!` };
 const B = { email: `fb.${run}@example.test`, password: `Pass-${run}-fb!` };
 

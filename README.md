@@ -31,7 +31,10 @@ npm run dev                  # open http://localhost:3000
 | `GROQ_STT_MODEL` | `whisper-large-v3-turbo` (speech-to-text for Speak and Interview) |
 | `MONGODB_URI` | Atlas → Connect → Drivers (a user with **readWrite on one database only**; server only) |
 | `MONGODB_DB_NAME` | The database name, e.g. `Taletalk` (collections + indexes are created by the app) |
-| `MONGODB_PROXY_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` | Optional, **Vercel only**: SOCKS5 proxy with a fixed IP so Atlas allows just that IP. All four or none; leave empty locally. See docs/DEPLOYMENT.md section 4 |
+| `MONGODB_PROXY_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` | **Required on Vercel**: fixed-IP SOCKS5 proxy (Atlas allows only its IP). Leave empty locally. See docs/DEPLOYMENT.md section 4 |
+| `MONGODB_PROXY_TLS_CA` (+ optional `_SERVERNAME`, `_CERT`, `_KEY`) | **Required on Vercel**: TLS to the proxy with your own CA; `_CERT`/`_KEY` = client certificate (mutual TLS) |
+| `MONGODB_PROXY_MODE` | `auto` (default), `required` or `off` |
+| `MONGODB_TEST_URI` | **Local tests only** (never Vercel): a separate test user with `readWrite` + `dbAdmin` on `taletalk_test` |
 | `BETTER_AUTH_SECRET` | Long random secret for login cookies (see `.env.example`; a different one on Vercel) |
 | `BETTER_AUTH_URL` | **Required on Vercel**: your production link, e.g. `https://taletalk-english.vercel.app` (only listed hosts may use login) |
 | `BETTER_AUTH_HOSTS` | Optional: extra exact hosts for login (custom domain, one Preview link). No wildcards |
@@ -63,10 +66,12 @@ Optional extras (see `.env.example`): `YOUTUBE_API_KEY` (title + caption/embeddi
    if needed `--rollback` (removes only what it copied). Supabase itself is only read, never changed.
 
 ### Tests
-Run against a **separate test database** (its name must end with `_test`; it is deleted afterwards):
+Run against a **separate test database** (its name must end with `_test`; it is deleted afterwards) with a
+**separate test user** in `MONGODB_TEST_URI` (`readWrite` + `dbAdmin` on `taletalk_test` only; never the app user,
+never on Vercel — see docs/DEPLOYMENT.md step F). The app under test uses that user too:
 ```bash
 npm run build
-MONGODB_DB_NAME=taletalk_test npx next start -p 3002
+MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test npx next start -p 3002
 MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-e2e.mjs      # login + database (AI=1 adds Talk)
 MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-friend.mjs   # Talk to a Friend (~10 small AI calls)
 MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-watch.mjs    # Watch & Read (~5 small AI calls)
@@ -74,6 +79,7 @@ node scripts/test-watch-unit.mjs                                                
 node scripts/test-auth-hosts-unit.mjs                                                  # login host allowlist (no server)
 node scripts/test-db-errors.mjs [--live]                                               # database error categories + redaction
 node scripts/test-db-proxy.mjs [--live]                                                # SOCKS5 proxy settings + real connections via a local test proxy
+node scripts/test-db-proxy-tls.mjs [--live]                                            # TLS bridge: certificates, PEM checks, backpressure, mutual TLS, destination rules (needs openssl)
 node scripts/db-diagnose.mjs                                                           # check YOUR database connection (no secrets printed)
 # scripts/test-auth-hosts.mjs: real origin (CSRF) checks on a simulated Vercel server (see the file header)
 ```
