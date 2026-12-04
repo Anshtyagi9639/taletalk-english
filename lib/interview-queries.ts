@@ -1,4 +1,5 @@
 import "server-only";
+import { desc, eq } from "drizzle-orm";
 import { isUuid } from "@/lib/books/queries";
 import type { InterviewMode, InterviewQuestion, InterviewReport, InterviewTurn } from "@/lib/interview";
 import { out, outAll } from "@/lib/db/scoped";
@@ -18,13 +19,13 @@ export type InterviewSession = {
 export async function getInterviewSession(id: string): Promise<InterviewSession | null> {
   if (!isUuid(id)) return null;
   const db = await requireUserDb();
-  const doc = await db.interview_sessions.findOne({ _id: id });
+  const doc = await db.interview_sessions.findOne({ where: eq(db.interview_sessions.t.id, id) });
   return doc ? out<InterviewSession>(doc) : null;
 }
 
 export async function getRecentInterviews(limit = 6) {
   const db = await requireUserDb();
-  const docs = await db.interview_sessions.find({}, { sort: { created_at: -1 }, limit }).toArray();
+  const docs = await db.interview_sessions.find({ orderBy: desc(db.interview_sessions.t.created_at), limit });
   return outAll<InterviewSession>(docs);
 }
 
@@ -40,8 +41,10 @@ export type BankItem = {
 
 export async function getAnswerBank(): Promise<BankItem[]> {
   const db = await requireUserDb();
-  const docs = await db.answer_bank
-    .find({}, { projection: { question: 1, category: 1, my_answer: 1, improved_answer: 1, feedback: 1, updated_at: 1 }, sort: { updated_at: -1 }, limit: 200 })
-    .toArray();
+  const docs = await db.answer_bank.find({
+    columns: ["question", "category", "my_answer", "improved_answer", "feedback", "updated_at"],
+    orderBy: desc(db.answer_bank.t.updated_at),
+    limit: 200,
+  });
   return outAll<BankItem>(docs);
 }

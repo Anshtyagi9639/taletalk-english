@@ -1,7 +1,7 @@
 "use server";
 
 import { addMinutes } from "@/lib/db/minutes";
-import { logDbError } from "@/lib/db/mongo";
+import { logDbError } from "@/lib/db/postgres";
 import { userDb } from "@/lib/session";
 
 /** Features that count practice minutes (Reading saves its minutes with the reading progress). */

@@ -1,12 +1,13 @@
 import "server-only";
+import { eq } from "drizzle-orm";
 import type { UserDb } from "@/lib/db/scoped";
 import type { NewBook } from "./queries";
 import type { ChapterDraft } from "./types";
 
-/** How many chapters we write to the database in one go. */
+/** How many chapters we write to the database in one statement. */
 const BATCH = 50;
 
-/** Chapter documents for a book (numbered from `firstNumber`). */
+/** Chapter rows for a book (numbered from `firstNumber`). */
 export function chapterDocs(bookId: string, chapters: ChapterDraft[], firstNumber = 1) {
   return chapters.map((c, j) => ({
     book_id: bookId,
@@ -17,43 +18,34 @@ export function chapterDocs(bookId: string, chapters: ChapterDraft[], firstNumbe
   }));
 }
 
-/** Deletes a book and everything that belongs to it (my documents only). */
+/**
+ * Deletes one of my books. The database removes its chapters and reading progress (on delete cascade)
+ * and forgets the book in daily plans and saved words (on delete set null), like before.
+ */
 export async function deleteBookData(db: UserDb, bookId: string) {
-  await Promise.all([
-    db.chapters.deleteMany({ book_id: bookId }),
-    db.reading_progress.deleteMany({ book_id: bookId }),
-    // Like "on delete set null" before: keep the plan / word, forget the book.
-    db.daily_plan.updateMany({ story_book_id: bookId }, { $set: { story_book_id: null } }),
-    db.daily_plan.updateMany({ backup_book_id: bookId }, { $set: { backup_book_id: null } }),
-    db.saved_words.updateMany({ source_book_id: bookId }, { $set: { source_book_id: null } }),
-  ]);
-  await db.books.deleteOne({ _id: bookId });
+  await db.books.delete(eq(db.books.t.id, bookId));
 }
 
 /**
- * Saves a book and all its chapters for the logged-in user.
- * If saving a chapter fails, the half-saved book is removed again.
- * Returns the new book id.
+ * Saves a book and all its chapters for the logged-in user, in ONE transaction:
+ * if any chapter fails, nothing is saved. Returns the new book id.
  */
 export async function saveBookWithChapters(db: UserDb, book: NewBook, chapters: ChapterDraft[]): Promise<string> {
   const wordCount = chapters.reduce((sum, c) => sum + c.wordCount, 0);
-  const bookId = await db.books.insertOne({ ...book, word_count: wordCount, chapter_count: chapters.length });
-  try {
+  return db.transaction(async (tx) => {
+    const bookId = await tx.books.insert({ ...book, word_count: wordCount, chapter_count: chapters.length });
     const docs = chapterDocs(bookId, chapters);
-    for (let i = 0; i < docs.length; i += BATCH) await db.chapters.insertMany(docs.slice(i, i + BATCH));
-    await addProgressRow(db, bookId);
-  } catch (err) {
-    await deleteBookData(db, bookId).catch(() => {});
-    throw err;
-  }
-  return bookId;
+    for (let i = 0; i < docs.length; i += BATCH) await tx.chapters.insertMany(docs.slice(i, i + BATCH));
+    await addProgressRow(tx, bookId);
+    return bookId;
+  });
 }
 
-/** A new book starts in "Want to read". */
+/** A new book starts in "Want to read" (an existing progress row is kept). */
 export async function addProgressRow(db: UserDb, bookId: string) {
-  await db.reading_progress.updateOne(
-    { book_id: bookId },
-    { $setOnInsert: { chapter_id: null, position: 0, percent: 0, status: "want", minutes: 0, updated_at: new Date() } },
-    { upsert: true },
+  const t = db.reading_progress.t;
+  await db.reading_progress.upsert(
+    { book_id: bookId, chapter_id: null, position: 0, percent: 0, status: "want", minutes: 0, updated_at: new Date() },
+    { target: [t.user_id, t.book_id] },
   );
 }

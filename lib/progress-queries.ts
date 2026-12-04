@@ -1,4 +1,5 @@
 import "server-only";
+import { asc, desc, eq, lte } from "drizzle-orm";
 import { addDays } from "@/lib/dates";
 import { outAll } from "@/lib/db/scoped";
 import { requireUserDb } from "@/lib/session";
@@ -18,15 +19,15 @@ export type DayMinutes = { date: string; byFeature: Record<string, number>; tota
 export async function getProgressStats(today: string) {
   const db = await requireUserDb();
   const [log, finished, words, mistakes, phrases, dueWords] = await Promise.all([
-    db.practice_log.find({}, { projection: { _id: 0, feature: 1, date: 1, minutes: 1 } }).toArray(),
-    db.reading_progress.countDocuments({ status: "finished" }),
-    db.saved_words.countDocuments(),
-    db.mistakes.countDocuments(),
-    db.saved_phrases.countDocuments(),
-    db.saved_words.countDocuments({ next_review_date: { $lte: today } }),
+    db.practice_log.find({ columns: ["feature", "date", "minutes"] }),
+    db.reading_progress.count(eq(db.reading_progress.t.status, "finished")),
+    db.saved_words.count(),
+    db.mistakes.count(),
+    db.saved_phrases.count(),
+    db.saved_words.count(lte(db.saved_words.t.next_review_date, today)),
   ]);
 
-  const rows = log as unknown as { feature: string; date: string; minutes: number }[];
+  const rows = log;
   const totals: Record<string, number> = {};
   for (const r of rows) totals[r.feature] = (totals[r.feature] ?? 0) + r.minutes;
 
@@ -82,20 +83,20 @@ export type SavedWord = {
   review_count: number;
 };
 
-const WORD_FIELDS = { word: 1, meaning: 1, example: 1, phonetic: 1, hindi: 1, next_review_date: 1, interval_days: 1, review_count: 1 };
+const WORD_FIELDS = ["word", "meaning", "example", "phonetic", "hindi", "next_review_date", "interval_days", "review_count"] as const;
 
 /** All my saved words (next review first). */
 export async function getAllWords(): Promise<SavedWord[]> {
   const db = await requireUserDb();
-  const docs = await db.saved_words.find({}, { projection: WORD_FIELDS, sort: { next_review_date: 1, _id: 1 }, limit: 500 }).toArray();
+  const t = db.saved_words.t;
+  const docs = await db.saved_words.find({ columns: WORD_FIELDS, orderBy: [asc(t.next_review_date), asc(t.id)], limit: 500 });
   return outAll<SavedWord>(docs);
 }
 
 export async function getDueWords(today: string): Promise<SavedWord[]> {
   const db = await requireUserDb();
-  const docs = await db.saved_words
-    .find({ next_review_date: { $lte: today } }, { projection: WORD_FIELDS, sort: { next_review_date: 1, _id: 1 }, limit: 30 })
-    .toArray();
+  const t = db.saved_words.t;
+  const docs = await db.saved_words.find({ where: lte(t.next_review_date, today), columns: WORD_FIELDS, orderBy: [asc(t.next_review_date), asc(t.id)], limit: 30 });
   return outAll<SavedWord>(docs);
 }
 
@@ -113,8 +114,10 @@ export type MistakeRow = {
 
 export async function getMistakes(): Promise<MistakeRow[]> {
   const db = await requireUserDb();
-  const docs = await db.mistakes
-    .find({}, { projection: { wrong: 1, right: 1, reason: 1, type: 1, source_feature: 1, review_count: 1, correct_count: 1, created_at: 1 }, sort: { created_at: -1 }, limit: 500 })
-    .toArray();
+  const docs = await db.mistakes.find({
+    columns: ["wrong", "right", "reason", "type", "source_feature", "review_count", "correct_count", "created_at"],
+    orderBy: desc(db.mistakes.t.created_at),
+    limit: 500,
+  });
   return outAll<MistakeRow>(docs);
 }

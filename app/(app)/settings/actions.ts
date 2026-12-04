@@ -1,7 +1,7 @@
 "use server";
 
 import { LEVELS, type Level } from "@/lib/books/types";
-import { logDbError } from "@/lib/db/mongo";
+import { logDbError } from "@/lib/db/postgres";
 import { updateProfile } from "@/lib/profile";
 import { userDb } from "@/lib/session";
 import { INTERESTS } from "@/lib/topics";

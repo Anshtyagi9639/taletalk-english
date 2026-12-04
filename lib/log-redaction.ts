@@ -9,7 +9,7 @@ import { redactText } from "@/lib/db/errors";
  */
 
 /** Env vars whose VALUES must never appear in logs. */
-const SECRET_NAME = /(KEY|SECRET|PASSWORD|TOKEN|URI|_USERNAME|_PROXY_HOST)$/;
+const SECRET_NAME = /(KEY|SECRET|PASSWORD|TOKEN|URI|DATABASE_URL(_UNPOOLED)?|_USERNAME|_PROXY_HOST)$/;
 
 function secretValues() {
   return Object.entries(process.env)

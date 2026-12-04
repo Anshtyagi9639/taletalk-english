@@ -6,8 +6,8 @@ import { isUuid } from "@/lib/books/queries";
 import { MISTAKE_TYPES, saveMistakes } from "@/lib/mistakes";
 import { getProfile } from "@/lib/profile";
 import { TALK_OPENING, TALK_SUMMARY, talkPartner } from "@/lib/prompts";
-import type { Document } from "mongodb";
-import { logDbError } from "@/lib/db/mongo";
+import { eq, sql } from "drizzle-orm";
+import { logDbError } from "@/lib/db/postgres";
 import { out } from "@/lib/db/scoped";
 import { actionDb } from "@/lib/session";
 import {
@@ -86,7 +86,7 @@ async function loadConversation(id: string) {
   const db = await actionDb();
   if (typeof db === "string") return null;
   const doc = await db.conversations
-    .findOne({ _id: id }, { projection: { kind: 1, topic: 1, title: 1, messages: 1, ended: 1 } })
+    .findOne({ where: eq(db.conversations.t.id, id), columns: ["kind", "topic", "title", "messages", "ended"] })
     .catch((err) => (logDbError("loadConversation", err), null));
   return doc
     ? { db, conv: out<{ id: string; kind: "topic" | "roleplay"; topic: string; title: string; messages: TalkMessage[]; ended: boolean }>(doc) }
@@ -120,7 +120,7 @@ export async function startTalk(setup: TalkSetup): Promise<{ ok: true; id: strin
     at: new Date().toISOString(),
   };
   try {
-    const id = await db.conversations.insertOne({
+    const id = await db.conversations.insert({
       kind: setup.kind,
       topic: setup.topic.slice(0, 120),
       title: about.title.slice(0, 120),
@@ -178,7 +178,9 @@ export async function sendTalkMessage(
   const reply: TalkMessage = { role: "assistant", text: answer.data.reply.trim(), suggestions: cleanSuggestions(answer.data.suggestions), at: now };
 
   try {
-    await db.conversations.updateOne({ _id: conv.id }, { $push: { messages: { $each: [user, reply] } } as Document, $set: { updated_at: new Date() } });
+    // Append both messages in one statement (like MongoDB's $push): parallel sends never lose a message.
+    const t = db.conversations.t;
+    await db.conversations.update(eq(t.id, conv.id), { messages: sql`${t.messages} || ${JSON.stringify([user, reply])}::jsonb`, updated_at: new Date() });
   } catch (err) {
     logDbError("sendTalkMessage", err);
     return { ok: false, error: "Could not save the message. Please try again." };
@@ -218,7 +220,7 @@ export async function endTalk(conversationId: string): Promise<{ ok: true; summa
   if (!loaded) return { ok: false, error: "This chat was not found." };
   const { db, conv } = loaded;
   if (!conv.messages.some((m) => m.role === "user")) {
-    await db.conversations.deleteOne({ _id: conv.id }).catch(() => {}); // nothing said: no need to keep it
+    await db.conversations.delete(eq(db.conversations.t.id, conv.id)).catch(() => {}); // nothing said: no need to keep it
     return { ok: false, error: "You did not say anything yet, so there is nothing to sum up." };
   }
 
@@ -248,12 +250,12 @@ export async function endTalk(conversationId: string): Promise<{ ok: true; summa
   };
 
   await db.conversations
-    .updateOne({ _id: conv.id }, { $set: { summary, ended: true, updated_at: new Date() } })
+    .update(eq(db.conversations.t.id, conv.id), { summary, ended: true, updated_at: new Date() })
     .catch((err) => logDbError("endTalk", err));
   // Phrases → my phrase list (duplicates are skipped by the unique index).
   for (const p of summary.phrases) {
     await db.saved_phrases
-      .insertOne({ situation: conv.title, phrase: p.phrase.slice(0, 300), usage_note: p.meaning.slice(0, 300) })
+      .insert({ situation: conv.title, phrase: p.phrase.slice(0, 300), usage_note: p.meaning.slice(0, 300) })
       .catch(() => {});
   }
   return { ok: true, summary };

@@ -1,7 +1,7 @@
 import { toNextJsHandler } from "better-auth/next-js";
 import { NextResponse } from "next/server";
 import { authConfigured, getAuthReady } from "@/lib/auth";
-import { isDbDown, logDbError, pingDb } from "@/lib/db/mongo";
+import { isDbDown, logDbError, pingDb } from "@/lib/db/postgres";
 
 /**
  * Better Auth's routes: /api/auth/sign-in/email, /api/auth/sign-up/email, /api/auth/sign-out, ...

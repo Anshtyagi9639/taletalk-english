@@ -1,7 +1,8 @@
 "use server";
 
-import { READY_BOOK } from "@/lib/books/queries";
-import { logDbError } from "@/lib/db/mongo";
+import { asc, ilike, or } from "drizzle-orm";
+import { readyAnd } from "@/lib/books/queries";
+import { logDbError } from "@/lib/db/postgres";
 import { outAll } from "@/lib/db/scoped";
 import { userDb } from "@/lib/session";
 
@@ -13,9 +14,9 @@ export type SearchResults = {
 
 const EMPTY: SearchResults = { books: [], words: [], phrases: [] };
 
-/** "a.b" → a regex that matches the text literally (no special characters), any case. */
+/** "50%_off" → an ILIKE pattern that matches the text literally (%, _ and \ escaped), any case. */
 function contains(text: string) {
-  return { $regex: text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
+  return `%${text.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 }
 
 /** Global search: my books (title/author), saved words and saved phrases (my own documents only). */
@@ -26,12 +27,13 @@ export async function searchEverything(query: string): Promise<SearchResults> {
     const db = await userDb();
     if (!db) return EMPTY;
     const like = contains(q);
+    const b = db.books.t;
+    const w = db.saved_words.t;
+    const p = db.saved_phrases.t;
     const [books, words, phrases] = await Promise.all([
-      db.books
-        .find({ ...READY_BOOK, $or: [{ title: like }, { author: like }] }, { projection: { title: 1, author: 1, level: 1 }, sort: { title: 1 }, limit: 6 })
-        .toArray(),
-      db.saved_words.find({ $or: [{ word: like }, { meaning: like }] }, { projection: { word: 1, meaning: 1 }, sort: { word: 1 }, limit: 6 }).toArray(),
-      db.saved_phrases.find({ $or: [{ phrase: like }, { situation: like }] }, { projection: { phrase: 1, situation: 1 }, limit: 6 }).toArray(),
+      db.books.find({ where: readyAnd(or(ilike(b.title, like), ilike(b.author, like))), columns: ["title", "author", "level"], orderBy: asc(b.title), limit: 6 }),
+      db.saved_words.find({ where: or(ilike(w.word, like), ilike(w.meaning, like)), columns: ["word", "meaning"], orderBy: asc(w.word), limit: 6 }),
+      db.saved_phrases.find({ where: or(ilike(p.phrase, like), ilike(p.situation, like)), columns: ["phrase", "situation"], limit: 6 }),
     ]);
     return {
       books: outAll<SearchResults["books"][number]>(books).map((b) => ({ ...b, author: b.author ?? null, level: b.level ?? null })),

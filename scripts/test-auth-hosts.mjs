@@ -3,23 +3,21 @@
  * Real Better Auth origin checks (CSRF) against a running app that pretends to be on Vercel.
  *
  *   npm run build
- *   # (MONGODB_PROXY_MODE=off: these servers only test login rules; on Vercel the DB proxy is otherwise required)
  *   # "Vercel preview" server:
- *   MONGODB_PROXY_MODE=off VERCEL=1 VERCEL_ENV=preview BETTER_AUTH_URL=https://taletalk-english.vercel.app \
+ *   VERCEL=1 VERCEL_ENV=preview BETTER_AUTH_URL=https://taletalk-english.vercel.app \
  *   BETTER_AUTH_HOSTS=taletalk-english-git-dev-anshs-projects.vercel.app \
  *   BETTER_AUTH_VERCEL_PROJECT=taletalk-english BETTER_AUTH_VERCEL_TEAM=anshs-projects \
- *   VERCEL_URL=taletalk-english-a1b2c3d4e-anshs-projects.vercel.app MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test npx next start -p 3004
+ *   VERCEL_URL=taletalk-english-a1b2c3d4e-anshs-projects.vercel.app DATABASE_URL="$TEST_DATABASE_URL" npx next start -p 3004
  *   # "Vercel without login settings" server:
- *   MONGODB_PROXY_MODE=off VERCEL=1 VERCEL_ENV=production MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test npx next start -p 3005
+ *   VERCEL=1 VERCEL_ENV=production DATABASE_URL="$TEST_DATABASE_URL" npx next start -p 3005
  *
- *   MONGODB_DB_NAME=taletalk_test node scripts/test-auth-hosts.mjs
+ *   node scripts/test-auth-hosts.mjs        (TEST_DATABASE_URL: see scripts/test-pg.mjs)
  *
  * Requests are sent with a chosen Host and Origin header (like a browser on that site would send).
  */
 import http from "node:http";
 import { readFileSync } from "node:fs";
-import { MongoClient } from "mongodb";
-import { testDbUri } from "./test-db-uri.mjs";
+import { testDatabaseUrl, testDb } from "./test-pg.mjs";
 
 const PREVIEW = process.env.BASE_PREVIEW || "http://localhost:3004";
 const MISSING = process.env.BASE_MISSING || "http://localhost:3005";
@@ -32,11 +30,7 @@ try {
 } catch {
   // environment only
 }
-if (!/_test$/.test(env.MONGODB_DB_NAME || "")) {
-  console.error('Refusing to run: MONGODB_DB_NAME must end with "_test".');
-  process.exit(1);
-}
-const TEST_URI = testDbUri(env); // separate test-only user (never the app's MONGODB_URI)
+const TEST_URL = testDatabaseUrl(env); // a TEST database only (never the app's DATABASE_URL); see scripts/test-pg.mjs
 
 const results = [];
 function check(name, ok, detail = "") {
@@ -143,10 +137,10 @@ async function main() {
 main()
   .catch((err) => check("test run finished without crashing", false, String(err?.message ?? err).slice(0, 300)))
   .finally(async () => {
-    const mongo = new MongoClient(TEST_URI, { serverSelectionTimeoutMS: 10_000 });
-    await mongo.connect().then(() => mongo.db(env.MONGODB_DB_NAME).dropDatabase()).catch(() => {});
-    await mongo.close().catch(() => {});
+    const tdb = testDb(TEST_URL);
+    await tdb.wipe().catch(() => {}); // only ever a TEST database (checked at the top)
+    await tdb.close().catch(() => {});
     const failed = results.filter((r) => !r).length;
-    console.log(`\n(test database ${env.MONGODB_DB_NAME} deleted)\n${results.length - failed}/${results.length} passed`);
+    console.log(`\n(test database emptied)\n${results.length - failed}/${results.length} passed`);
     process.exitCode = failed ? 1 : 0;
   });

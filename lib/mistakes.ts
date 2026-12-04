@@ -1,5 +1,5 @@
 import "server-only";
-import { logDbError } from "@/lib/db/mongo";
+import { logDbError } from "@/lib/db/postgres";
 import type { UserDb } from "@/lib/db/scoped";
 import { userDb } from "@/lib/session";
 

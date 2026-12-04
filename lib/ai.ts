@@ -1,6 +1,7 @@
 import "server-only";
 import OpenAI from "openai";
-import { DB_DOWN, isDbDown, logDbError } from "@/lib/db/mongo";
+import { gte, lt } from "drizzle-orm";
+import { DB_DOWN, isDbDown, logDbError } from "@/lib/db/postgres";
 import type { UserDb } from "@/lib/db/scoped";
 import { userDb } from "@/lib/session";
 import { GRAMMAR_CHECK, systemPrompt } from "@/lib/prompts";
@@ -102,7 +103,7 @@ async function guard(): Promise<Ctx> {
   if (!db) throw new AiError("Please log in again.");
 
   const since = (ms: number) => new Date(Date.now() - ms);
-  const count = (from: Date) => db.ai_usage.countDocuments({ created_at: { $gte: from } });
+  const count = (from: Date) => db.ai_usage.count(gte(db.ai_usage.t.created_at, from));
   let lastMinute: number, lastDay: number;
   try {
     [lastMinute, lastDay] = await Promise.all([count(since(60_000)), count(since(86_400_000))]);
@@ -117,9 +118,20 @@ async function guard(): Promise<Ctx> {
 
 type Usage = { inputTokens?: number; outputTokens?: number; audioSeconds?: number };
 
+/** Usage rows are only needed for limits and the monthly count: older ones are deleted (keeps the free database small). */
+const KEEP_USAGE_DAYS = 180;
+/** When this server instance last deleted old usage rows (at most once a day; replaces MongoDB's TTL index). */
+let lastUsageCleanup = 0;
+
 async function logUsage(ctx: Ctx, feature: string, model: string, u: Usage) {
+  if (Date.now() - lastUsageCleanup > 86_400_000) {
+    lastUsageCleanup = Date.now();
+    void ctx.db.ai_usage
+      .delete(lt(ctx.db.ai_usage.t.created_at, new Date(Date.now() - KEEP_USAGE_DAYS * 86_400_000)))
+      .catch((err) => logDbError("ai_usage cleanup", err));
+  }
   try {
-    await ctx.db.ai_usage.insertOne({
+    await ctx.db.ai_usage.insert({
       feature,
       model,
       input_tokens: u.inputTokens ?? 0,

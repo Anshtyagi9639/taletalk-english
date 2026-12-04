@@ -2,8 +2,8 @@
 /**
  * Tests for "Talk to a Friend" against a running app (uses about 10 small OpenAI requests).
  *
- *   MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test npx next start -p 3002
- *   MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-friend.mjs
+ *   DATABASE_URL="$TEST_DATABASE_URL" npx next start -p 3002
+ *   BASE=http://localhost:3002 node scripts/test-friend.mjs        (TEST_DATABASE_URL: see scripts/test-pg.mjs)
  *
  * Voice: the browser in this test has no real microphone or speaker, so a FAKE speech engine is
  * injected (it "hears" a sentence we give it, and records what the app says aloud). This tests the
@@ -11,8 +11,7 @@
  * The test database is deleted at the end; the script only runs on a "*_test" database.
  */
 import { readFileSync } from "node:fs";
-import { MongoClient } from "mongodb";
-import { testDbUri } from "./test-db-uri.mjs";
+import { testDatabaseUrl, testDb } from "./test-pg.mjs";
 import { chromium } from "playwright";
 
 const BASE = process.env.BASE || "http://localhost:3002";
@@ -25,12 +24,7 @@ try {
 } catch {
   // environment only
 }
-const DB_NAME = env.MONGODB_DB_NAME || "";
-if (!/_test$/.test(DB_NAME)) {
-  console.error(`Refusing to run: MONGODB_DB_NAME must end with "_test" (got "${DB_NAME}").`);
-  process.exit(1);
-}
-const TEST_URI = testDbUri(env); // separate test-only user (never the app's MONGODB_URI)
+const TEST_URL = testDatabaseUrl(env); // a TEST database only (never the app's DATABASE_URL); see scripts/test-pg.mjs
 
 const results = [];
 function check(name, ok, detail = "") {
@@ -111,13 +105,12 @@ async function waitMessages(db, id, n, seconds = 90) {
   return doc;
 }
 
-const mongo = new MongoClient(TEST_URI, { serverSelectionTimeoutMS: 10_000 });
+const tdb = testDb(TEST_URL);
 const A = { email: `fa.${run}@example.test`, password: `Pass-${run}-fa!` };
 const B = { email: `fb.${run}@example.test`, password: `Pass-${run}-fb!` };
 
 async function main() {
-  await mongo.connect();
-  const db = mongo.db(DB_NAME);
+  const db = tdb;
   check("sign up two test users", (await signUp(A.email, A.password)) === 200 && (await signUp(B.email, B.password)) === 200);
   const userA = await db.collection("user").findOne({ email: A.email });
 
@@ -308,9 +301,9 @@ async function main() {
 main()
   .catch((err) => check("test run finished without crashing", false, String(err?.message ?? err).slice(0, 400)))
   .finally(async () => {
-    await mongo.db(DB_NAME).dropDatabase().catch(() => {});
-    await mongo.close();
+    await tdb.wipe().catch(() => {}); // only ever a TEST database (checked at the top)
+    await tdb.close().catch(() => {});
     const failed = results.filter((r) => !r.ok);
-    console.log(`\n(test database ${DB_NAME} deleted)\n${results.length - failed.length}/${results.length} passed`);
+    console.log(`\n(test database emptied)\n${results.length - failed.length}/${results.length} passed`);
     process.exitCode = failed.length ? 1 : 0;
   });

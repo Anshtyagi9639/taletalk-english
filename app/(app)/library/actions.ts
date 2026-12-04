@@ -3,13 +3,13 @@
 import { cleanGutenbergText } from "@/lib/books/clean";
 import { downloadGutenbergText, getGutenbergMeta } from "@/lib/books/gutenberg";
 import { genreFromSubjects, levelFromChapters } from "@/lib/books/levels";
-import { isUuid, READY_BOOK } from "@/lib/books/queries";
+import { and, eq, gte, inArray, lt, sql } from "drizzle-orm";
+import { isUuid, readyAnd } from "@/lib/books/queries";
 import { addProgressRow, chapterDocs, deleteBookData, saveBookWithChapters } from "@/lib/books/save";
 import { countWords, splitIntoChapters } from "@/lib/books/split";
 import { findStarter } from "@/lib/books/starters";
 import type { ChapterDraft, ReadingStatus } from "@/lib/books/types";
-import { DB_DOWN, isDbDown, logDbError } from "@/lib/db/mongo";
-import { isDuplicate } from "@/lib/db/scoped";
+import { DB_DOWN, isDbDown, isDuplicate, logDbError } from "@/lib/db/postgres";
 import { userDb } from "@/lib/session";
 
 export type ActionResult<T = object> = ({ ok: true } & T) | { ok: false; error: string };
@@ -37,9 +37,9 @@ export async function addGutenbergBook(
     if (!db) return { ok: false, error: LOGIN_AGAIN };
 
     // Already in my library? Then just open it.
-    const existing = await db.books.findOne({ gutenberg_id: gutenbergId }, { projection: { title: 1, chapter_count: 1 } });
+    const existing = await db.books.findOne({ where: eq(db.books.t.gutenberg_id, gutenbergId), columns: ["title", "chapter_count"] });
     if (existing) {
-      return { ok: true, bookId: existing._id as unknown as string, title: existing.title, chapters: existing.chapter_count, already: true };
+      return { ok: true, bookId: existing.id, title: existing.title, chapters: existing.chapter_count, already: true };
     }
 
     const meta = await getGutenbergMeta(gutenbergId);
@@ -125,12 +125,13 @@ export async function startUpload(input: {
     const db = await userDb();
     if (!db) return { ok: false, error: LOGIN_AGAIN };
     // Clean up my uploads that stopped half-way (closed tab, lost internet).
-    const stale = await db.books
-      .find({ upload_pending: true, created_at: { $lt: new Date(Date.now() - STALE_UPLOAD_MS) } }, { projection: { _id: 1 } })
-      .toArray();
-    for (const b of stale) await deleteBookData(db, b._id as unknown as string);
+    const stale = await db.books.find({
+      where: and(eq(db.books.t.upload_pending, true), lt(db.books.t.created_at, new Date(Date.now() - STALE_UPLOAD_MS))),
+      columns: ["id"],
+    });
+    for (const b of stale) await deleteBookData(db, b.id);
 
-    const bookId = await db.books.insertOne({
+    const bookId = await db.books.insert({
       title,
       author,
       cover_url: null,
@@ -155,12 +156,15 @@ export async function addUploadChapters(bookId: string, firstNumber: number, cha
   try {
     const db = await userDb();
     if (!db) return { ok: false, error: LOGIN_AGAIN };
-    const book = await db.books.findOne({ _id: bookId, upload_pending: true }, { projection: { chapter_count: 1 } });
+    const book = await db.books.findOne({ where: and(eq(db.books.t.id, bookId), eq(db.books.t.upload_pending, true)), columns: ["chapter_count"] });
     if (!book) return { ok: false, error: "This upload was not found. Please upload the file again." };
     if (firstNumber + clean.length - 1 > book.chapter_count) return { ok: false, error: BAD_UPLOAD };
-    // Sending the same part again (a retry) replaces it.
-    await db.chapters.deleteMany({ book_id: bookId, number: { $gte: firstNumber, $lt: firstNumber + clean.length } });
-    await db.chapters.insertMany(chapterDocs(bookId, clean, firstNumber));
+    // Sending the same part again (a retry) replaces it — in one transaction.
+    const ch = db.chapters.t;
+    await db.transaction(async (tx) => {
+      await tx.chapters.delete(and(eq(ch.book_id, bookId), gte(ch.number, firstNumber), lt(ch.number, firstNumber + clean.length)));
+      await tx.chapters.insertMany(chapterDocs(bookId, clean, firstNumber));
+    });
     return { ok: true };
   } catch (err) {
     return dbFail("addUploadChapters", err, "Sorry, we could not save this book. Please try again.");
@@ -172,11 +176,13 @@ export async function finishUpload(bookId: string): Promise<ActionResult<{ bookI
   try {
     const db = await userDb();
     if (!db) return { ok: false, error: LOGIN_AGAIN };
-    const book = await db.books.findOne({ _id: bookId, upload_pending: true }, { projection: { title: 1, chapter_count: 1 } });
+    const book = await db.books.findOne({ where: and(eq(db.books.t.id, bookId), eq(db.books.t.upload_pending, true)), columns: ["title", "chapter_count"] });
     if (!book) return { ok: false, error: "This upload was not found. Please upload the file again." };
-    const [stats] = await db.chapters
-      .aggregate([{ $match: { book_id: bookId } }, { $group: { _id: null, n: { $sum: 1 }, words: { $sum: "$word_count" } } }])
-      .toArray();
+    const ch = db.chapters.t;
+    const [stats] = await db.chapters.select(
+      { n: sql<number>`count(*)::int`, words: sql<number>`coalesce(sum(${ch.word_count}), 0)::int` },
+      { where: eq(ch.book_id, bookId) },
+    );
     if (!stats || stats.n !== book.chapter_count) {
       return { ok: false, error: "Some parts of the book did not arrive. Please upload it again." };
     }
@@ -184,7 +190,7 @@ export async function finishUpload(bookId: string): Promise<ActionResult<{ bookI
       await deleteBookData(db, bookId);
       return { ok: false, error: "We could not find enough text in this file." };
     }
-    await db.books.updateOne({ _id: bookId }, { $set: { word_count: stats.words }, $unset: { upload_pending: "" } });
+    await db.books.update(eq(db.books.t.id, bookId), { word_count: stats.words, upload_pending: false });
     await addProgressRow(db, bookId);
     return { ok: true, bookId, title: book.title, chapters: stats.n };
   } catch (err) {
@@ -198,7 +204,7 @@ export async function cancelUpload(bookId: string): Promise<ActionResult> {
   try {
     const db = await userDb();
     if (!db) return { ok: false, error: LOGIN_AGAIN };
-    const book = await db.books.findOne({ _id: bookId, upload_pending: true }, { projection: { _id: 1 } });
+    const book = await db.books.findOne({ where: and(eq(db.books.t.id, bookId), eq(db.books.t.upload_pending, true)), columns: ["id"] });
     if (book) await deleteBookData(db, bookId);
     return { ok: true };
   } catch (err) {
@@ -218,15 +224,13 @@ export async function setBookStatus(bookId: string, status: ReadingStatus): Prom
   try {
     const db = await userDb();
     if (!db) return { ok: false, error: LOGIN_AGAIN };
-    if (!(await db.books.countDocuments({ _id: bookId }))) return { ok: false, error: "Something is wrong with this book." };
+    if (!(await db.books.count(eq(db.books.t.id, bookId)))) return { ok: false, error: "Something is wrong with this book." };
     const finished = status === "finished";
-    await db.reading_progress.updateOne(
-      { book_id: bookId },
-      {
-        $set: { status, updated_at: new Date(), ...(finished ? { percent: 100 } : {}) },
-        $setOnInsert: { chapter_id: null, position: 0, minutes: 0, ...(finished ? {} : { percent: 0 }) },
-      },
-      { upsert: true },
+    const rp = db.reading_progress.t;
+    const now = new Date();
+    await db.reading_progress.upsert(
+      { book_id: bookId, status, updated_at: now, chapter_id: null, position: 0, minutes: 0, percent: finished ? 100 : 0 },
+      { target: [rp.user_id, rp.book_id], set: { status, updated_at: now, ...(finished ? { percent: 100 } : {}) } },
     );
     return { ok: true };
   } catch (err) {
@@ -254,12 +258,16 @@ export async function searchInsideBooks(query: string): Promise<string[]> {
   try {
     const db = await userDb();
     if (!db) return [];
-    // $text understands "quoted phrases" and -minus words, like the old web search.
-    const rows = await db.chapters.find({ $text: { $search: q } }, { projection: { _id: 0, book_id: 1 }, limit: 1000 }).toArray();
-    const ids = [...new Set(rows.map((r) => r.book_id as string))];
+    // websearch_to_tsquery understands "quoted phrases" and -minus words, like a web search (English stemming).
+    const ch = db.chapters.t;
+    const rows = await db.chapters.select(
+      { book_id: ch.book_id },
+      { where: sql`${ch.search} @@ websearch_to_tsquery('english', ${q})`, groupBy: [ch.book_id], limit: 1000 },
+    );
+    const ids = rows.map((r) => r.book_id);
     if (ids.length === 0) return [];
-    const ready = await db.books.find({ _id: { $in: ids }, ...READY_BOOK }, { projection: { _id: 1 } }).toArray();
-    const ok = new Set(ready.map((b) => b._id as unknown as string));
+    const ready = await db.books.find({ where: readyAnd(inArray(db.books.t.id, ids)), columns: ["id"] });
+    const ok = new Set(ready.map((b) => b.id));
     return ids.filter((id) => ok.has(id));
   } catch (err) {
     logDbError("searchInsideBooks", err);

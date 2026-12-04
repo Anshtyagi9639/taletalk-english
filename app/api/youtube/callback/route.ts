@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { logDbError } from "@/lib/db/mongo";
+import { logDbError } from "@/lib/db/postgres";
 import { userDb } from "@/lib/session";
 import { isVideoId } from "@/lib/watch/youtube";
 
@@ -49,11 +49,8 @@ export async function GET(request: NextRequest) {
     const token = (await res.json()) as { access_token?: string; expires_in?: number };
     if (!token.access_token) return back("failed");
     const seconds = Math.min(3600, Math.max(60, Number(token.expires_in) || 3600));
-    await db.youtube_tokens.updateOne(
-      {},
-      { $set: { access_token: token.access_token, expires_at: new Date(Date.now() + seconds * 1000) } },
-      { upsert: true },
-    );
+    const fields = { access_token: token.access_token, expires_at: new Date(Date.now() + seconds * 1000) };
+    await db.youtube_tokens.upsert(fields, { target: [db.youtube_tokens.t.user_id], set: fields });
     return back("connected");
   } catch (err) {
     logDbError("youtube callback", err);

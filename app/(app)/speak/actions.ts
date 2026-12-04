@@ -3,7 +3,8 @@
 import { aiAction, chat } from "@/lib/ai";
 import { PHONETIC_HELP } from "@/lib/prompts";
 import { getContinueReading } from "@/lib/reader/queries";
-import { logDbError } from "@/lib/db/mongo";
+import { eq } from "drizzle-orm";
+import { logDbError } from "@/lib/db/postgres";
 import { actionDb } from "@/lib/session";
 import { isSpeakable, sentenceRanges } from "@/lib/text/sentences";
 
@@ -23,8 +24,8 @@ export async function getStorySentences(): Promise<
   if (typeof db === "string") return { ok: false, error: db };
   let progress, chapter;
   try {
-    progress = await db.reading_progress.findOne({ book_id: current.bookId }, { projection: { chapter_id: 1, position: 1 } });
-    chapter = progress?.chapter_id ? await db.chapters.findOne({ _id: progress.chapter_id }, { projection: { content: 1 } }) : null;
+    progress = await db.reading_progress.findOne({ where: eq(db.reading_progress.t.book_id, current.bookId), columns: ["chapter_id", "position"] });
+    chapter = progress?.chapter_id ? await db.chapters.findOne({ where: eq(db.chapters.t.id, progress.chapter_id), columns: ["content"] }) : null;
   } catch (err) {
     logDbError("getStorySentences", err);
   }
@@ -41,7 +42,7 @@ export async function getStorySentences(): Promise<
     });
   }
   if (out.length === 0) return { ok: false, error: "No good sentences found here. Try the everyday sentences." };
-  return { ok: true, bookTitle: current.title, chapterId: chapter._id as unknown as string, sentences: out };
+  return { ok: true, bookTitle: current.title, chapterId: chapter.id, sentences: out };
 }
 
 export type SoundTip = { word: string; sounds: string; tip: string };

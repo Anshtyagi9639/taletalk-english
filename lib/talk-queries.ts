@@ -1,4 +1,5 @@
 import "server-only";
+import { desc, eq, sql } from "drizzle-orm";
 import { isUuid } from "@/lib/books/queries";
 import { out } from "@/lib/db/scoped";
 import { requireUserDb } from "@/lib/session";
@@ -18,7 +19,10 @@ export type Conversation = {
 export async function getConversation(id: string): Promise<Conversation | null> {
   if (!isUuid(id)) return null;
   const db = await requireUserDb();
-  const doc = await db.conversations.findOne({ _id: id }, { projection: { kind: 1, topic: 1, title: 1, messages: 1, summary: 1, ended: 1, updated_at: 1 } });
+  const doc = await db.conversations.findOne({
+    where: eq(db.conversations.t.id, id),
+    columns: ["kind", "topic", "title", "messages", "summary", "ended", "updated_at"],
+  });
   return doc ? out<Conversation>(doc) : null;
 }
 
@@ -34,15 +38,18 @@ export type ConversationListItem = {
 /** My recent chats (newest first). */
 export async function getRecentConversations(limit = 8): Promise<ConversationListItem[]> {
   const db = await requireUserDb();
-  const docs = await db.conversations
-    .find({}, { projection: { title: 1, ended: 1, updated_at: 1, messages: 1, summary: 1 }, sort: { updated_at: -1 }, limit })
-    .toArray();
-  return docs.map((d) => out<Conversation>(d)).map((c) => ({
-    id: c.id,
-    title: c.title,
-    ended: c.ended,
-    updated_at: c.updated_at,
-    messageCount: Array.isArray(c.messages) ? c.messages.length : 0,
-    summary: (c.summary as TalkSummary | null)?.summary ?? null,
-  }));
+  const t = db.conversations.t;
+  // Only the count and the summary line (not every message) leave the database.
+  const rows = await db.conversations.select(
+    {
+      id: t.id,
+      title: t.title,
+      ended: t.ended,
+      updated_at: t.updated_at,
+      messageCount: sql<number>`jsonb_array_length(${t.messages})`,
+      summary: sql<string | null>`${t.summary} ->> 'summary'`,
+    },
+    { orderBy: desc(t.updated_at), limit },
+  );
+  return rows.map((r) => ({ ...r, updated_at: r.updated_at.toISOString(), messageCount: Number(r.messageCount ?? 0), summary: r.summary ?? null }));
 }

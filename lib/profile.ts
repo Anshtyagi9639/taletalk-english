@@ -1,7 +1,7 @@
 import "server-only";
 import { LEVELS, type Level } from "@/lib/books/types";
 import type { InterviewProfile } from "@/lib/interview";
-import type { UserDb } from "@/lib/db/scoped";
+import type { SetValues, UserDb } from "@/lib/db/scoped";
 import { requireUserDb } from "@/lib/session";
 
 export type Profile = {
@@ -16,9 +16,9 @@ export type Profile = {
 /** My learning profile (safe defaults if the row is missing). */
 export async function getProfile(): Promise<Profile> {
   const db = await requireUserDb();
-  const data = await db.profiles.findOne({});
+  const data = await db.profiles.findOne();
   return {
-    level: LEVELS.includes(data?.level) ? (data!.level as Level) : "A2",
+    level: LEVELS.includes(data?.level as Level) ? (data!.level as Level) : "A2",
     interests: Array.isArray(data?.interests) ? data!.interests : [],
     dailyGoalMinutes: Number(data?.daily_goal_minutes) || 25,
     hindiHelp: Boolean(data?.hindi_help),
@@ -31,7 +31,12 @@ export async function getProfile(): Promise<Profile> {
   };
 }
 
-/** Saves some profile fields (creates my profile the first time). */
-export async function updateProfile(db: UserDb, patch: Record<string, unknown>) {
-  await db.profiles.updateOne({}, { $set: { ...patch, updated_at: new Date() } }, { upsert: true });
+/** Profile fields that can be saved (unknown names are a type error, not a silent new field). */
+export type ProfilePatch = Omit<SetValues<"profiles">, "created_at" | "updated_at">;
+
+/** Saves some profile fields (creates my profile the first time: one row per user). */
+export async function updateProfile(db: UserDb, patch: ProfilePatch) {
+  const t = db.profiles.t;
+  const set = { ...patch, updated_at: new Date() };
+  await db.profiles.upsert(set as never, { target: [t.user_id], set });
 }

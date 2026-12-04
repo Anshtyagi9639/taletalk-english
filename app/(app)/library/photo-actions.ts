@@ -7,7 +7,8 @@ import { getOpenLibraryWork, searchOpenLibraryByTitle } from "@/lib/books/openli
 import { LEVELS, type GutenbergResult, type Level, type OpenLibraryResult } from "@/lib/books/types";
 import { BOOK_PHOTO, BOOK_SUMMARY } from "@/lib/prompts";
 import { addProgressRow } from "@/lib/books/save";
-import { logDbError } from "@/lib/db/mongo";
+import { eq } from "drizzle-orm";
+import { logDbError } from "@/lib/db/postgres";
 import { actionDb } from "@/lib/session";
 
 // ---------------------------------------------------------------------------
@@ -135,8 +136,8 @@ export async function addInfoOnlyBook(input: {
 
   const url = `https://openlibrary.org${input.key}`;
   try {
-    const existing = await db.books.findOne({ external_url: url }, { projection: { _id: 1 } });
-    if (existing) return { ok: true, bookId: existing._id as unknown as string, already: true };
+    const existing = await db.books.findOne({ where: eq(db.books.t.external_url, url), columns: ["id"] });
+    if (existing) return { ok: true, bookId: existing.id, already: true };
   } catch (err) {
     logDbError("addInfoOnlyBook", err);
     return { ok: false, error: "Could not save the book. Please try again." };
@@ -171,7 +172,7 @@ export async function addInfoOnlyBook(input: {
   if (!answer.ok) return { ok: false, error: answer.error };
 
   try {
-    const bookId = await db.books.insertOne({
+    const bookId = await db.books.insert({
       title,
       author,
       cover_url: work.coverUrl,

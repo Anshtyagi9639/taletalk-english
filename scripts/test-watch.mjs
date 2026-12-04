@@ -2,16 +2,15 @@
 /**
  * Browser tests for Watch & Read against a running app (uses 4-5 small OpenAI requests).
  *
- *   MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test npx next start -p 3002
- *   MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-watch.mjs
+ *   DATABASE_URL="$TEST_DATABASE_URL" npx next start -p 3002
+ *   BASE=http://localhost:3002 node scripts/test-watch.mjs        (TEST_DATABASE_URL: see scripts/test-pg.mjs)
  *
  * The YouTube player script is replaced by a small FAKE (so the tests do not depend on YouTube's network):
  * it records seekTo() calls, lets the test set the playback time, and reports "embedding not allowed"
  * (error 150) for the video id BLOCKED0000. Only *_test databases are used, and deleted at the end.
  */
 import { readFileSync } from "node:fs";
-import { MongoClient } from "mongodb";
-import { testDbUri } from "./test-db-uri.mjs";
+import { testDatabaseUrl, testDb } from "./test-pg.mjs";
 import { chromium } from "playwright";
 
 const BASE = process.env.BASE || "http://localhost:3002";
@@ -24,12 +23,7 @@ try {
 } catch {
   // environment only
 }
-const DB_NAME = env.MONGODB_DB_NAME || "";
-if (!/_test$/.test(DB_NAME)) {
-  console.error(`Refusing to run: MONGODB_DB_NAME must end with "_test" (got "${DB_NAME}").`);
-  process.exit(1);
-}
-const TEST_URI = testDbUri(env); // separate test-only user (never the app's MONGODB_URI)
+const TEST_URL = testDatabaseUrl(env); // a TEST database only (never the app's DATABASE_URL); see scripts/test-pg.mjs
 
 const results = [];
 function check(name, ok, detail = "") {
@@ -107,13 +101,12 @@ async function upload(page, name, text) {
   await page.getByLabel("Transcript file").setInputFiles({ name, mimeType: "text/plain", buffer: Buffer.from(text) });
 }
 
-const mongo = new MongoClient(TEST_URI, { serverSelectionTimeoutMS: 10_000 });
+const tdb = testDb(TEST_URL);
 const A = { email: `wa.${run}@example.test`, password: `Pass-${run}-wa!` };
 const B = { email: `wb.${run}@example.test`, password: `Pass-${run}-wb!` };
 
 async function main() {
-  await mongo.connect();
-  const db = mongo.db(DB_NAME);
+  const db = tdb;
   check("sign up two users", (await signUp(A.email, A.password)) === 200 && (await signUp(B.email, B.password)) === 200);
   const userA = await db.collection("user").findOne({ email: A.email });
 
@@ -274,7 +267,7 @@ async function main() {
 
     // ----- Rate limit -----
     const now = new Date();
-    await db.collection("ai_usage").insertMany(Array.from({ length: 20 }, () => ({ _id: crypto.randomUUID(), user_id: userA._id, feature: "test.fill", created_at: now })));
+    await db.collection("ai_usage").insertMany(Array.from({ length: 20 }, () => ({ _id: crypto.randomUUID(), user_id: userA._id, feature: "test.fill", model: "test", created_at: now })));
     await page.getByRole("tab", { name: "Explain simply" }).click();
     await page.getByRole("button", { name: "Explain in simple English" }).click();
     await page.getByText(/going very fast/).waitFor({ timeout: 20_000 }).catch(() => {});
@@ -351,9 +344,9 @@ async function main() {
 main()
   .catch((err) => check("test run finished without crashing", false, String(err?.message ?? err).slice(0, 400)))
   .finally(async () => {
-    await mongo.db(DB_NAME).dropDatabase().catch(() => {});
-    await mongo.close();
+    await tdb.wipe().catch(() => {}); // only ever a TEST database (checked at the top)
+    await tdb.close().catch(() => {});
     const failed = results.filter((r) => !r.ok);
-    console.log(`\n(test database ${DB_NAME} deleted)\n${results.length - failed.length}/${results.length} passed`);
+    console.log(`\n(test database emptied)\n${results.length - failed.length}/${results.length} passed`);
     process.exitCode = failed.length ? 1 : 0;
   });

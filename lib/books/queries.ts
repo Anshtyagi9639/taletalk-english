@@ -1,6 +1,7 @@
 import "server-only";
-import type { Document } from "mongodb";
+import { and, asc, desc, eq, inArray, isNotNull, type SQL } from "drizzle-orm";
 import { out, outAll } from "@/lib/db/scoped";
+import { books as B } from "@/lib/db/schema";
 import { requireUserDb } from "@/lib/session";
 import type { BookSource, Level, LibraryBook, ReadingStatus } from "./types";
 
@@ -10,25 +11,25 @@ export function isUuid(id: string) {
 }
 
 /** Books that are fully saved (an upload that is still sending its chapters is hidden). */
-export const READY_BOOK = { upload_pending: { $ne: true } };
+export const READY_BOOK: SQL = eq(B.upload_pending, false);
+/** READY_BOOK and another condition. */
+export const readyAnd = (where?: SQL): SQL => (where ? and(READY_BOOK, where)! : READY_BOOK);
 
 /** The fields the Library grid needs (never the big ones). */
-export const BOOK_PROJECTION = {
-  title: 1, author: 1, cover_url: 1, source: 1, level: 1, genre: 1, word_count: 1, chapter_count: 1, created_at: 1,
-} as const;
+export const BOOK_PROJECTION = ["title", "author", "cover_url", "source", "level", "genre", "word_count", "chapter_count", "created_at"] as const;
 
 type Progress = { status: ReadingStatus; percent: number };
 
 /** Book id → my reading status and %. */
 export async function progressByBook(bookIds?: string[]): Promise<Map<string, Progress>> {
   const db = await requireUserDb();
-  const rows = await db.reading_progress
-    .find(bookIds ? { book_id: { $in: bookIds } } : {}, { projection: { book_id: 1, status: 1, percent: 1 } })
-    .toArray();
-  return new Map(rows.map((r) => [r.book_id as string, { status: r.status as ReadingStatus, percent: Number(r.percent ?? 0) }]));
+  if (bookIds && bookIds.length === 0) return new Map();
+  const t = db.reading_progress.t;
+  const rows = await db.reading_progress.find({ where: bookIds ? inArray(t.book_id, bookIds) : undefined, columns: ["book_id", "status", "percent"] });
+  return new Map(rows.map((r) => [r.book_id, { status: r.status as ReadingStatus, percent: Number(r.percent ?? 0) }]));
 }
 
-function toLibraryBook(doc: Document, progress?: Progress): LibraryBook {
+function toLibraryBook(doc: object, progress?: Progress): LibraryBook {
   const b = out<Omit<LibraryBook, "status" | "percent">>(doc);
   return { ...b, status: progress?.status ?? "want", percent: Number(progress?.percent ?? 0) };
 }
@@ -37,16 +38,16 @@ function toLibraryBook(doc: Document, progress?: Progress): LibraryBook {
 export async function getLibraryBooks(): Promise<LibraryBook[]> {
   const db = await requireUserDb();
   const [books, progress] = await Promise.all([
-    db.books.find(READY_BOOK, { projection: BOOK_PROJECTION, sort: { created_at: -1 } }).toArray(),
+    db.books.find({ where: READY_BOOK, columns: BOOK_PROJECTION, orderBy: desc(B.created_at) }),
     progressByBook(),
   ]);
-  return books.map((b) => toLibraryBook(b, progress.get(b._id as unknown as string)));
+  return books.map((b) => toLibraryBook(b, progress.get(b.id)));
 }
 
 /** Gutenberg ids already in my library (to show "Added" in search). */
 export async function getMyGutenbergIds(): Promise<number[]> {
   const db = await requireUserDb();
-  const rows = await db.books.find({ gutenberg_id: { $type: "number" } }, { projection: { gutenberg_id: 1 } }).toArray();
+  const rows = await db.books.find({ where: isNotNull(B.gutenberg_id), columns: ["gutenberg_id"] });
   return rows.map((r) => r.gutenberg_id as number);
 }
 
@@ -67,10 +68,11 @@ export async function getBookDetails(id: string): Promise<BookDetails | null> {
   if (!isUuid(id)) return null;
   const db = await requireUserDb();
   const [book, chapters, progress] = await Promise.all([
-    db.books.findOne({ _id: id, ...READY_BOOK }, {
-      projection: { ...BOOK_PROJECTION, summary: 1, gutenberg_id: 1, is_public_domain: 1, external_url: 1, published_year: 1, level_reason: 1 },
+    db.books.findOne({
+      where: readyAnd(eq(B.id, id)),
+      columns: [...BOOK_PROJECTION, "summary", "gutenberg_id", "is_public_domain", "external_url", "published_year", "level_reason"],
     }),
-    db.chapters.find({ book_id: id }, { projection: { number: 1, title: 1, word_count: 1 }, sort: { number: 1 } }).toArray(),
+    db.chapters.find({ where: eq(db.chapters.t.book_id, id), columns: ["number", "title", "word_count"], orderBy: asc(db.chapters.t.number) }),
     progressByBook([id]),
   ]);
   if (!book) return null;

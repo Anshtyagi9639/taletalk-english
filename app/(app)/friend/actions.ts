@@ -1,10 +1,10 @@
 "use server";
 
-import type { Document } from "mongodb";
+import { and, eq, sql } from "drizzle-orm";
 import type { AiMessage } from "@/lib/ai";
 import { aiAction, chat } from "@/lib/ai";
 import { isUuid } from "@/lib/books/queries";
-import { logDbError } from "@/lib/db/mongo";
+import { logDbError } from "@/lib/db/postgres";
 import { out } from "@/lib/db/scoped";
 import {
   findScenario,
@@ -127,7 +127,7 @@ async function loadChat(id: string) {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false as const, error: db };
   try {
-    const doc = await db.friend_chats.findOne({ _id: id }, { projection: { scenario: 1, mode: 1, track: 1, messages: 1, ended: 1 } });
+    const doc = await db.friend_chats.findOne({ where: eq(db.friend_chats.t.id, id), columns: ["scenario", "mode", "track", "messages", "ended"] });
     return doc ? { ok: true as const, db, chat: out<Chat>(doc) } : null;
   } catch (err) {
     logDbError("friend loadChat", err);
@@ -164,7 +164,7 @@ export async function startFriendChat(input: { scenario: string; mode: FriendMod
 
   const first: FriendMessage = { role: "assistant", name: sc.partner, text: cleanReply(opening.data.reply), at: new Date().toISOString() };
   try {
-    const id = await db.friend_chats.insertOne({
+    const id = await db.friend_chats.insert({
       scenario: sc.id,
       title: sc.label,
       mode,
@@ -223,7 +223,8 @@ export async function sendFriendMessage(
   const reply: FriendMessage = { role: "assistant", name: sc.partner, text: cleanReply(answer.data.reply), at: now };
 
   try {
-    await db.friend_chats.updateOne({ _id: c.id }, { $push: { messages: { $each: [user, reply] } } as Document, $set: { updated_at: new Date() } });
+    const t = db.friend_chats.t;
+    await db.friend_chats.update(eq(t.id, c.id), { messages: sql`${t.messages} || ${JSON.stringify([user, reply])}::jsonb`, updated_at: new Date() });
   } catch (err) {
     logDbError("sendFriendMessage", err);
     return { ok: false, error: NOT_SAVED };
@@ -272,10 +273,13 @@ export async function changeFriendScenario(id: string, scenario: string): Promis
   const note: FriendMessage = { role: "note", text: `New scenario: ${sc.emoji} ${sc.label}`, at: now };
   const reply: FriendMessage = { role: "assistant", name: sc.partner, text: cleanReply(opening.data.reply), at: now };
   try {
-    await db.friend_chats.updateOne(
-      { _id: c.id },
-      { $push: { messages: { $each: [note, reply] } } as Document, $set: { scenario: sc.id, title: sc.label, updated_at: new Date() } },
-    );
+    const t = db.friend_chats.t;
+    await db.friend_chats.update(eq(t.id, c.id), {
+      messages: sql`${t.messages} || ${JSON.stringify([note, reply])}::jsonb`,
+      scenario: sc.id,
+      title: sc.label,
+      updated_at: new Date(),
+    });
   } catch (err) {
     logDbError("changeFriendScenario", err);
     return { ok: false, error: NOT_SAVED };
@@ -289,8 +293,8 @@ export async function setFriendMode(id: string, mode: FriendMode): Promise<{ ok:
   const db = await actionDb();
   if (typeof db === "string") return { ok: false };
   try {
-    const res = await db.friend_chats.updateOne({ _id: id }, { $set: { mode } });
-    return { ok: res.matchedCount === 1 };
+    const matched = await db.friend_chats.update(eq(db.friend_chats.t.id, id), { mode });
+    return { ok: matched === 1 };
   } catch (err) {
     logDbError("setFriendMode", err);
     return { ok: false };
@@ -382,11 +386,11 @@ export async function summarizeFriendChat(id: string): Promise<{ ok: true; summa
     practise: res.data.practise.slice(0, 3),
     phrases: res.data.phrases.slice(0, 5),
   };
-  await db.friend_chats.updateOne({ _id: c.id }, { $set: { summary } }).catch((err) => logDbError("friend summary save", err));
+  await db.friend_chats.update(eq(db.friend_chats.t.id, c.id), { summary }).catch((err) => logDbError("friend summary save", err));
   if (c.track) {
     for (const p of summary.phrases) {
       await db.saved_phrases
-        .insertOne({ situation: sc?.label ?? "Talk to a Friend", phrase: p.phrase.slice(0, 300), usage_note: p.meaning.slice(0, 300) })
+        .insert({ situation: sc?.label ?? "Talk to a Friend", phrase: p.phrase.slice(0, 300), usage_note: p.meaning.slice(0, 300) })
         .catch(() => {}); // already saved: fine
     }
   }
@@ -399,8 +403,8 @@ export async function rateConfidence(id: string, rating: number): Promise<{ ok: 
   const db = await actionDb();
   if (typeof db === "string") return { ok: false };
   try {
-    const res = await db.friend_chats.updateOne({ _id: id, track: true }, { $set: { confidence: rating } });
-    return { ok: res.matchedCount === 1 };
+    const matched = await db.friend_chats.update(and(eq(db.friend_chats.t.id, id), eq(db.friend_chats.t.track, true)), { confidence: rating });
+    return { ok: matched === 1 };
   } catch (err) {
     logDbError("rateConfidence", err);
     return { ok: false };
@@ -412,8 +416,8 @@ export async function endFriendChat(id: string): Promise<{ ok: boolean }> {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false };
   try {
-    const res = await db.friend_chats.updateOne({ _id: id }, { $set: { ended: true, updated_at: new Date() } });
-    return { ok: res.matchedCount === 1 };
+    const matched = await db.friend_chats.update(eq(db.friend_chats.t.id, id), { ended: true, updated_at: new Date() });
+    return { ok: matched === 1 };
   } catch (err) {
     logDbError("endFriendChat", err);
     return { ok: false };
@@ -426,8 +430,8 @@ export async function deleteFriendChats(id: string | "all"): Promise<{ ok: boole
   const db = await actionDb();
   if (typeof db === "string") return { ok: false, deleted: 0 };
   try {
-    const res = id === "all" ? await db.friend_chats.deleteMany({}) : await db.friend_chats.deleteMany({ _id: id });
-    return { ok: true, deleted: res.deletedCount };
+    const deleted = id === "all" ? await db.friend_chats.delete() : await db.friend_chats.delete(eq(db.friend_chats.t.id, id));
+    return { ok: true, deleted };
   } catch (err) {
     logDbError("deleteFriendChats", err);
     return { ok: false, deleted: 0 };

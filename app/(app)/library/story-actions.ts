@@ -6,7 +6,7 @@ import { LEVELS, type Level } from "@/lib/books/types";
 import { STORY_WRITER } from "@/lib/prompts";
 import { cleanKeyWords, cleanQuestions, KEY_WORD_SCHEMA, QUESTION_SCHEMA, type KeyWord, type QuizQuestion } from "@/lib/quiz";
 import { addProgressRow, deleteBookData } from "@/lib/books/save";
-import { logDbError } from "@/lib/db/mongo";
+import { logDbError } from "@/lib/db/postgres";
 import { actionDb } from "@/lib/session";
 import { STORY_TOPICS, type StoryTopic } from "@/lib/topics";
 
@@ -70,7 +70,7 @@ export async function createStory(input: {
 
   let bookId: string;
   try {
-    bookId = await db.books.insertOne({
+    bookId = await db.books.insert({
       title: story.title.slice(0, 200) || `${topic.label} story`,
       cover_url: null,
       author: "TaleTalk AI",
@@ -88,7 +88,7 @@ export async function createStory(input: {
   }
 
   try {
-    await db.chapters.insertOne({
+    await db.chapters.insert({
       book_id: bookId,
       number: 1,
       title: story.title.slice(0, 200),

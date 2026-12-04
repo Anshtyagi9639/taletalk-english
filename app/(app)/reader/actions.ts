@@ -6,9 +6,9 @@ import { MISTAKE_TYPES, saveMistakes } from "@/lib/mistakes";
 import { CHAPTER_CHECK, EXPLAIN_SIMPLY, RETELL_CHECK, SENTENCE_GRAMMAR, TRANSLATE_HINDI, WORD_HELP } from "@/lib/prompts";
 import { cleanKeyWords, cleanQuestions, KEY_WORD_SCHEMA, QUESTION_SCHEMA, type KeyWord, type QuizQuestion } from "@/lib/quiz";
 import { addDays } from "@/lib/dates";
+import { and, eq, sql } from "drizzle-orm";
 import { addMinutes } from "@/lib/db/minutes";
-import { logDbError } from "@/lib/db/mongo";
-import { isDuplicate } from "@/lib/db/scoped";
+import { isDuplicate, logDbError } from "@/lib/db/postgres";
 import { updateProfile } from "@/lib/profile";
 import { actionDb, userDb } from "@/lib/session";
 import { isValidVoice, SPEEDS } from "@/lib/voices";
@@ -42,22 +42,24 @@ export async function saveReadingProgress(input: {
     const db = await userDb();
     if (!db) return { ok: false, error: "Please log in again." };
     // The chapter must be mine and belong to this book.
-    if (!(await db.chapters.countDocuments({ _id: chapterId, book_id: bookId }))) return { ok: false, error: "Bad progress data." };
-    const prev = await db.reading_progress.findOne({ book_id: bookId }, { projection: { status: 1 } });
-    const done = finished || prev?.status === "finished"; // a finished book stays finished
-    await db.reading_progress.updateOne(
-      { book_id: bookId },
+    if (!(await db.chapters.count(and(eq(db.chapters.t.id, chapterId), eq(db.chapters.t.book_id, bookId))))) return { ok: false, error: "Bad progress data." };
+    const rp = db.reading_progress.t;
+    const pos = Math.max(0, Math.floor(position));
+    const now = new Date();
+    // One atomic upsert: a finished book stays finished; minutes add up even with two tabs open.
+    await db.reading_progress.upsert(
+      { book_id: bookId, chapter_id: chapterId, position: pos, percent: finished ? 100 : pct, status: finished ? "finished" : "reading", minutes: newMinutes, updated_at: now },
       {
-        $set: {
+        target: [rp.user_id, rp.book_id],
+        set: {
           chapter_id: chapterId,
-          position: Math.max(0, Math.floor(position)),
+          position: pos,
           percent: finished ? 100 : pct,
-          status: done ? "finished" : "reading",
-          updated_at: new Date(),
+          status: finished ? "finished" : sql`case when ${rp.status} = 'finished' then 'finished' else 'reading' end`,
+          minutes: sql`${rp.minutes} + ${newMinutes}`,
+          updated_at: now,
         },
-        $inc: { minutes: newMinutes },
       },
-      { upsert: true },
     );
     if (newMinutes > 0) await addMinutes(db, "reading", localDate, newMinutes);
     return { ok: true };
@@ -120,7 +122,7 @@ const WORD_SCHEMA = {
 /** "Also explain in Hindi" setting from my profile. */
 async function wantsHindi() {
   const db = await userDb();
-  const data = await db?.profiles.findOne({}, { projection: { hindi_help: 1 } });
+  const data = await db?.profiles.findOne({ columns: ["hindi_help"] });
   return Boolean(data?.hindi_help);
 }
 
@@ -155,8 +157,8 @@ export async function saveWord(input: {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false, error: db };
   try {
-    const sourceBook = input.bookId && isUuid(input.bookId) && (await db.books.countDocuments({ _id: input.bookId })) ? input.bookId : null;
-    await db.saved_words.insertOne({
+    const sourceBook = input.bookId && isUuid(input.bookId) && (await db.books.count(eq(db.books.t.id, input.bookId))) ? input.bookId : null;
+    await db.saved_words.insert({
       word,
       meaning: input.meaning.slice(0, 500),
       example: input.example.slice(0, 500) || null,
@@ -207,7 +209,7 @@ export async function getChapterCheck(chapterId: string) {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false as const, error: db };
   const chapter = await db.chapters
-    .findOne({ _id: chapterId }, { projection: { title: 1, content: 1, summary: 1, questions: 1, key_words: 1 } })
+    .findOne({ where: eq(db.chapters.t.id, chapterId), columns: ["title", "content", "summary", "questions", "key_words"] })
     .catch((err) => (logDbError("getChapterCheck", err), null));
   if (!chapter) return { ok: false as const, error: "Chapter not found." };
 
@@ -234,7 +236,7 @@ export async function getChapterCheck(chapterId: string) {
     };
     // Cache it on the chapter (so we never pay twice).
     await db.chapters
-      .updateOne({ _id: chapterId }, { $set: { summary: check.summary, questions: check.questions, key_words: check.keyWords } })
+      .update(eq(db.chapters.t.id, chapterId), { summary: check.summary, questions: check.questions, key_words: check.keyWords })
       .catch((err) => logDbError("cache chapter check", err));
     return check;
   });
@@ -285,7 +287,7 @@ export async function checkRetelling(chapterId: string, text: string) {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false as const, error: db };
   const chapter = await db.chapters
-    .findOne({ _id: chapterId }, { projection: { title: 1, summary: 1, content: 1 } })
+    .findOne({ where: eq(db.chapters.t.id, chapterId), columns: ["title", "summary", "content"] })
     .catch((err) => (logDbError("checkRetelling", err), null));
   if (!chapter) return { ok: false as const, error: "Chapter not found." };
 

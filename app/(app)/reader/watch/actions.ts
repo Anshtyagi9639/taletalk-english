@@ -2,8 +2,9 @@
 
 import { aiAction, chat } from "@/lib/ai";
 import { isUuid } from "@/lib/books/queries";
-import { logDbError } from "@/lib/db/mongo";
-import { isDuplicate, out } from "@/lib/db/scoped";
+import { eq, lt } from "drizzle-orm";
+import { isDuplicate, logDbError } from "@/lib/db/postgres";
+import { out } from "@/lib/db/scoped";
 import { WATCH_QUIZ, WATCH_SUMMARY } from "@/lib/prompts";
 import { cleanQuestions, QUESTION_SCHEMA, type QuizQuestion } from "@/lib/quiz";
 import { actionDb } from "@/lib/session";
@@ -35,9 +36,9 @@ export async function getVideoInfo(videoId: string): Promise<{ ok: true; info: V
   if (typeof db === "string") return { ok: false, error: db };
   const [info, saved] = await Promise.all([
     fetchVideoInfo(videoId),
-    db.watch_items.findOne({ video_id: videoId }, { projection: { _id: 1 } }).catch(() => null),
+    db.watch_items.findOne({ where: eq(db.watch_items.t.video_id, videoId), columns: ["id"] }).catch(() => null),
   ]);
-  return { ok: true, info, ownerImport: ownerImportConfigured(), savedId: (saved?._id as unknown as string) ?? null };
+  return { ok: true, info, ownerImport: ownerImportConfigured(), savedId: saved?.id ?? null };
 }
 
 // ---------------------------------------------------------------------------
@@ -70,25 +71,24 @@ export async function saveWatchItem(input: {
   const language = /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(input.language ?? "") ? input.language! : "en";
   const now = new Date();
   try {
-    const doc = await db.watch_items.findOneAndUpdate(
-      { video_id: input.videoId },
-      {
-        $set: {
-          title,
-          source,
-          format: parsed.format,
-          language,
-          cues: parsed.cues,
-          timed: parsed.timed,
-          chars: parsed.chars,
-          summary: null, // a new transcript → old summary / quiz are not valid any more
-          quiz: null,
-          updated_at: now,
-        },
-      },
-      { upsert: true, returnDocument: "after", projection: { _id: 1 } },
-    );
-    return { ok: true, id: doc!._id as unknown as string };
+    const t = db.watch_items.t;
+    const fields = {
+      title,
+      source,
+      format: parsed.format,
+      language,
+      cues: parsed.cues,
+      timed: parsed.timed,
+      chars: parsed.chars,
+      summary: null, // a new transcript → old summary / quiz are not valid any more
+      quiz: null,
+      updated_at: now,
+    };
+    // One saved transcript per video: insert, or replace the one I saved before (unique user + video).
+    await db.watch_items.upsert({ video_id: input.videoId, ...fields }, { target: [t.user_id, t.video_id], set: fields });
+    const doc = await db.watch_items.findOne({ where: eq(t.video_id, input.videoId), columns: ["id"] });
+    if (!doc) return { ok: false, error: SAVE_FAILED };
+    return { ok: true, id: doc.id };
   } catch (err) {
     if (isDuplicate(err)) return { ok: false, error: "Saved in another tab at the same time. Please reload." };
     logDbError("saveWatchItem", err);
@@ -103,8 +103,8 @@ export async function renameWatchItem(id: string, title: string): Promise<{ ok: 
   const db = await actionDb();
   if (typeof db === "string") return { ok: false, error: db };
   try {
-    const res = await db.watch_items.updateOne({ _id: id }, { $set: { title: t, updated_at: new Date() } });
-    return res.matchedCount ? { ok: true, title: t } : { ok: false, error: NOT_FOUND };
+    const matched = await db.watch_items.update(eq(db.watch_items.t.id, id), { title: t, updated_at: new Date() });
+    return matched ? { ok: true, title: t } : { ok: false, error: NOT_FOUND };
   } catch (err) {
     logDbError("renameWatchItem", err);
     return { ok: false, error: SAVE_FAILED };
@@ -117,8 +117,8 @@ export async function deleteWatchItem(id: string): Promise<{ ok: boolean }> {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false };
   try {
-    const res = await db.watch_items.deleteOne({ _id: id });
-    return { ok: res.deletedCount === 1 };
+    const deleted = await db.watch_items.delete(eq(db.watch_items.t.id, id));
+    return { ok: deleted === 1 };
   } catch (err) {
     logDbError("deleteWatchItem", err);
     return { ok: false };
@@ -133,7 +133,7 @@ async function loadCues(id: string) {
   if (!isUuid(id)) return { error: NOT_FOUND } as const;
   const db = await actionDb();
   if (typeof db === "string") return { error: db } as const;
-  const doc = await db.watch_items.findOne({ _id: id }, { projection: { cues: 1, title: 1, summary: 1, quiz: 1 } }).catch(() => null);
+  const doc = await db.watch_items.findOne({ where: eq(db.watch_items.t.id, id), columns: ["cues", "title", "summary", "quiz"] }).catch(() => null);
   if (!doc) return { error: NOT_FOUND } as const;
   const w = out<{ id: string; cues: Cue[]; title: string; summary: WatchSummary | null; quiz: QuizQuestion[] | null }>(doc);
   return { db, w } as const;
@@ -171,7 +171,7 @@ export async function summarizeWatch(id: string, refresh = false): Promise<{ ok:
     note: res.data.note.trim(),
     cut: ai.cut,
   };
-  await db.watch_items.updateOne({ _id: w.id }, { $set: { summary } }).catch((err) => logDbError("save watch summary", err));
+  await db.watch_items.update(eq(db.watch_items.t.id, w.id), { summary }).catch((err) => logDbError("save watch summary", err));
   return { ok: true, summary };
 }
 
@@ -192,7 +192,7 @@ export async function quizWatch(id: string, refresh = false): Promise<{ ok: true
   if (!res.ok) return res;
   const questions = cleanQuestions(res.data.questions).slice(0, 5);
   if (questions.length === 0) return { ok: false, error: "No questions came back. Please try again." };
-  await db.watch_items.updateOne({ _id: w.id }, { $set: { quiz: questions } }).catch((err) => logDbError("save watch quiz", err));
+  await db.watch_items.update(eq(db.watch_items.t.id, w.id), { quiz: questions }).catch((err) => logDbError("save watch quiz", err));
   return { ok: true, questions };
 }
 
@@ -203,9 +203,12 @@ export async function quizWatch(id: string, refresh = false): Promise<{ ok: true
 async function youtubeToken() {
   const db = await actionDb();
   if (typeof db === "string") return { error: db } as const;
-  const t = await db.youtube_tokens.findOne({}, { projection: { access_token: 1, expires_at: 1 } }).catch(() => null);
+  // An expired token is never used (and is deleted: this replaces MongoDB's TTL index).
+  const yt = db.youtube_tokens.t;
+  await db.youtube_tokens.delete(lt(yt.expires_at, new Date())).catch(() => {});
+  const t = await db.youtube_tokens.findOne({ columns: ["access_token", "expires_at"] }).catch(() => null);
   if (!t || !(t.expires_at instanceof Date) || t.expires_at.getTime() < Date.now() + 30_000) return { error: "connect" } as const;
-  return { token: t.access_token as string } as const;
+  return { token: t.access_token } as const;
 }
 
 export async function listOwnerCaptions(videoId: string): Promise<{ ok: true; tracks: CaptionTrack[] } | { ok: false; error: string; connect?: boolean }> {
@@ -237,6 +240,6 @@ export async function importOwnerCaption(trackId: string): Promise<{ ok: true; r
 export async function disconnectYouTube(): Promise<{ ok: boolean }> {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false };
-  await db.youtube_tokens.deleteMany({}).catch(() => {});
+  await db.youtube_tokens.delete().catch(() => {});
   return { ok: true };
 }

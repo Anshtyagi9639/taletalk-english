@@ -3,17 +3,16 @@
  * End-to-end tests for login + MongoDB (runs against a running app).
  *
  *   1. npm run build
- *   2. MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test PORT=3002 npm start        (a SEPARATE test database!)
- *   3. MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-e2e.mjs
- *      Optional: BASE_DOWN=http://localhost:3003 → an app started with an unreachable MONGODB_URI
+ *   2. DATABASE_URL="$TEST_DATABASE_URL" PORT=3002 npm start        (a SEPARATE test database!)
+ *   3. BASE=http://localhost:3002 node scripts/test-e2e.mjs        (TEST_DATABASE_URL: see scripts/test-pg.mjs)
+ *      Optional: BASE_DOWN=http://localhost:3003 → an app started with an unreachable DATABASE_URL
  *      Optional: AI=1 → also test Talk (2 small OpenAI requests)
  *
  * The test database is deleted at the end. The script refuses to run on a database
  * whose name does not end with "_test", so it can never touch real data.
  */
 import { readFileSync } from "node:fs";
-import { MongoClient } from "mongodb";
-import { testDbUri } from "./test-db-uri.mjs";
+import { testDatabaseUrl, testDb } from "./test-pg.mjs";
 import { chromium } from "playwright";
 import { makeDocx, makePdf, STORY } from "./test-e2e-files.mjs";
 
@@ -34,12 +33,7 @@ function loadEnv() {
   return env;
 }
 const env = loadEnv();
-const DB_NAME = env.MONGODB_DB_NAME || "";
-if (!/_test$/.test(DB_NAME)) {
-  console.error(`Refusing to run: MONGODB_DB_NAME must end with "_test" (got "${DB_NAME}").`);
-  process.exit(1);
-}
-const TEST_URI = testDbUri(env); // separate test-only user (never the app's MONGODB_URI)
+const TEST_URL = testDatabaseUrl(env); // a TEST database only (never the app's DATABASE_URL); see scripts/test-pg.mjs
 
 // ---------------------------------------------------------------------------
 const results = [];
@@ -63,14 +57,13 @@ async function api(path, body, cookie = "", base = BASE, ip = IP) {
 const get = (path, cookie = "") => fetch(`${BASE}${path}`, { redirect: "manual", headers: cookie ? { Cookie: cookie } : {} });
 
 // ---------------------------------------------------------------------------
-const mongo = new MongoClient(TEST_URI, { serverSelectionTimeoutMS: 10_000 });
+const tdb = testDb(TEST_URL);
 const run = Date.now().toString(36);
 const A = { email: `a.${run}@example.test`, password: `Pass-${run}-A!x` };
 const B = { email: `b.${run}@example.test`, password: `Pass-${run}-B!x` };
 
 async function main() {
-  await mongo.connect();
-  const db = mongo.db(DB_NAME);
+  const db = tdb;
 
   // ----- health + protected routes -----
   const health = await fetch(`${BASE}/api/health`).then(async (r) => ({ status: r.status, body: await r.json() }));
@@ -253,7 +246,7 @@ async function main() {
   const books = await idx("books");
   const chapters = await idx("chapters");
   const words = await idx("saved_words");
-  check("indexes created (books, chapters text search, unique words)", books.includes("user_created") && chapters.includes("user_text") && words.includes("user_word_unique"), `${books.length + chapters.length + words.length} indexes`);
+  check("indexes created (books, chapters text search, unique words)", books.includes("books_user_created_idx") && chapters.includes("chapters_search_idx") && words.includes("saved_words_user_word_uidx"), `${books.length + chapters.length + words.length} indexes`);
 
   // ----- database down (optional second app instance) -----
   if (BASE_DOWN) {
@@ -268,15 +261,15 @@ async function main() {
 }
 
 main()
-  .catch((err) => check("test run finished without crashing", false, String(err?.message ?? err).replaceAll(TEST_URI, "<uri>").slice(0, 300)))
+  .catch((err) => check("test run finished without crashing", false, String(err?.message ?? err).replaceAll(TEST_URL, "<url>").slice(0, 300)))
   .finally(async () => {
     try {
-      await mongo.db(DB_NAME).dropDatabase(); // only ever a *_test database (checked at the top)
-      console.log(`\n(test database ${DB_NAME} deleted)`);
+      await tdb.wipe(); // only ever a TEST database (checked at the top)
+      console.log("\n(test database emptied)");
     } catch {
       // ignore
     }
-    await mongo.close();
+    await tdb.close().catch(() => {});
     const failed = results.filter((r) => !r.ok);
     console.log(`\n${results.length - failed.length}/${results.length} passed`);
     process.exitCode = failed.length ? 1 : 0;

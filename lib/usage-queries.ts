@@ -1,4 +1,5 @@
 import "server-only";
+import { count, gte } from "drizzle-orm";
 import { requireUserDb } from "@/lib/session";
 
 /** Our own daily AI limit (same as LIMITS.perDay in lib/ai.ts). */
@@ -26,20 +27,21 @@ export async function getAiUsageThisMonth(today: string) {
   const db = await requireUserDb();
   const monthStart = new Date(`${today.slice(0, 8)}01T00:00:00Z`);
   const dayAgo = new Date(Date.now() - 86_400_000);
-  const [perFeature, count] = await Promise.all([
-    db.ai_usage.aggregate([{ $match: { created_at: { $gte: monthStart } } }, { $group: { _id: "$feature", n: { $sum: 1 } } }]).toArray(),
-    db.ai_usage.countDocuments({ created_at: { $gte: dayAgo } }),
+  const t = db.ai_usage.t;
+  const [perFeature, lastDay] = await Promise.all([
+    db.ai_usage.select({ feature: t.feature, n: count() }, { where: gte(t.created_at, monthStart), groupBy: [t.feature] }),
+    db.ai_usage.count(gte(t.created_at, dayAgo)),
   ]);
   const byGroup = new Map<string, number>();
   let calls = 0;
   for (const r of perFeature) {
-    const name = group(String(r._id));
-    byGroup.set(name, (byGroup.get(name) ?? 0) + (r.n as number));
-    calls += r.n as number;
+    const name = group(String(r.feature));
+    byGroup.set(name, (byGroup.get(name) ?? 0) + Number(r.n));
+    calls += Number(r.n);
   }
   return {
     calls,
-    today: count,
+    today: lastDay,
     dailyLimit: DAILY_LIMIT,
     groups: [...byGroup.entries()].map(([name, calls]) => ({ name, calls })).sort((a, b) => b.calls - a.calls),
   };

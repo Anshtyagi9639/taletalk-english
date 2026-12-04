@@ -3,14 +3,14 @@
 import { LEVELS, type Level } from "@/lib/books/types";
 import { PLACEMENT_QUESTIONS } from "@/lib/placement/questions";
 import { scorePlacement } from "@/lib/placement/score";
-import { logDbError } from "@/lib/db/mongo";
-import { updateProfile } from "@/lib/profile";
+import { logDbError } from "@/lib/db/postgres";
+import { updateProfile, type ProfilePatch } from "@/lib/profile";
 import { userDb } from "@/lib/session";
 import { INTERESTS } from "@/lib/topics";
 
 type Saved = { ok: true; level: Level; right: number; total: number } | { ok: false; error: string };
 
-async function saveProfile(patch: Record<string, unknown>) {
+async function saveProfile(patch: ProfilePatch) {
   try {
     const db = await userDb();
     if (!db) return "Please log in again.";

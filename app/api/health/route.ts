@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { connection } from "next/server";
-import { pingDb } from "@/lib/db/mongo";
+import { pingDb } from "@/lib/db/postgres";
 
 /**
  * GET /api/health → is the database reachable? For uptime monitors (e.g. a free cron ping,

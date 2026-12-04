@@ -14,7 +14,8 @@ import {
 import { MISTAKE_TYPES, saveMistakes } from "@/lib/mistakes";
 import { getProfile } from "@/lib/profile";
 import { INTERVIEW_FEEDBACK, INTERVIEW_QUESTIONS, INTERVIEW_REPORT } from "@/lib/prompts";
-import { logDbError } from "@/lib/db/mongo";
+import { eq } from "drizzle-orm";
+import { logDbError } from "@/lib/db/postgres";
 import { out } from "@/lib/db/scoped";
 import { updateProfile } from "@/lib/profile";
 import { actionDb } from "@/lib/session";
@@ -102,7 +103,7 @@ export async function startInterview(mode: InterviewMode): Promise<{ ok: true; i
 
   try {
     const now = new Date();
-    const id = await db.interview_sessions.insertOne({ mode, role: role || null, questions, turns: [], report: null, ended: false, updated_at: now });
+    const id = await db.interview_sessions.insert({ mode, role: role || null, questions, turns: [], report: null, ended: false, updated_at: now });
     return { ok: true, id };
   } catch (err) {
     logDbError("startInterview", err);
@@ -181,7 +182,7 @@ async function loadSession(id: string) {
   const db = await actionDb();
   if (typeof db === "string") return null;
   const doc = await db.interview_sessions
-    .findOne({ _id: id }, { projection: { mode: 1, role: 1, questions: 1, turns: 1, ended: 1 } })
+    .findOne({ where: eq(db.interview_sessions.t.id, id), columns: ["mode", "role", "questions", "turns", "ended"] })
     .catch((err) => (logDbError("loadSession", err), null));
   return doc ? { db, session: out<Session>(doc) } : null;
 }
@@ -226,7 +227,7 @@ export async function answerQuestion(
   const turn: InterviewTurn = { index, answer: a, voice, feedback, at: new Date().toISOString() };
   const turns = [...session.turns.filter((t) => t.index !== index), turn].sort((x, y) => x.index - y.index);
   try {
-    await db.interview_sessions.updateOne({ _id: session.id }, { $set: { turns, updated_at: new Date() } });
+    await db.interview_sessions.update(eq(db.interview_sessions.t.id, session.id), { turns, updated_at: new Date() });
   } catch (err) {
     logDbError("answerQuestion", err);
     return { ok: false, error: "Could not save your answer. Please try again." };
@@ -277,7 +278,7 @@ export async function endInterview(sessionId: string): Promise<{ ok: true; repor
     improve: res.data.improve.slice(0, 3),
   };
   await db.interview_sessions
-    .updateOne({ _id: session.id }, { $set: { report, ended: true, updated_at: new Date() } })
+    .update(eq(db.interview_sessions.t.id, session.id), { report, ended: true, updated_at: new Date() })
     .catch((err) => logDbError("endInterview", err));
   return { ok: true, report };
 }
@@ -299,7 +300,7 @@ export async function saveToAnswerBank(input: {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false as const, error: db };
   try {
-    await db.answer_bank.insertOne({
+    await db.answer_bank.insert({
       question,
       category: input.category.slice(0, 30) || null,
       my_answer: myAnswer,
@@ -319,8 +320,8 @@ export async function updateAnswer(id: string, improved: string) {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false as const };
   try {
-    const res = await db.answer_bank.updateOne({ _id: id }, { $set: { improved_answer: improved.trim().slice(0, 4000), updated_at: new Date() } });
-    return { ok: res.matchedCount === 1 };
+    const matched = await db.answer_bank.update(eq(db.answer_bank.t.id, id), { improved_answer: improved.trim().slice(0, 4000), updated_at: new Date() });
+    return { ok: matched === 1 };
   } catch (err) {
     logDbError("updateAnswer", err);
     return { ok: false as const };
@@ -332,8 +333,8 @@ export async function deleteAnswer(id: string) {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false as const };
   try {
-    const res = await db.answer_bank.deleteOne({ _id: id });
-    return { ok: res.deletedCount === 1 };
+    const deleted = await db.answer_bank.delete(eq(db.answer_bank.t.id, id));
+    return { ok: deleted === 1 };
   } catch (err) {
     logDbError("deleteAnswer", err);
     return { ok: false as const };

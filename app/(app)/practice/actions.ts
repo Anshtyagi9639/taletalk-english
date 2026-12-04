@@ -23,8 +23,8 @@ import {
   WORD_HELPER,
   WRITING_CHECK,
 } from "@/lib/prompts";
-import { logDbError } from "@/lib/db/mongo";
-import { isDuplicate } from "@/lib/db/scoped";
+import { eq } from "drizzle-orm";
+import { isDuplicate, logDbError } from "@/lib/db/postgres";
 import { actionDb } from "@/lib/session";
 
 type Fail = { ok: false; error: string };
@@ -309,7 +309,7 @@ export async function savePhrase(situation: string, phrase: string, note: string
   const db = await actionDb();
   if (typeof db === "string") return { ok: false as const, error: db };
   try {
-    await db.saved_phrases.insertOne({ situation: situation.trim().slice(0, 150) || "General", phrase: p, usage_note: note.trim().slice(0, 300) || null });
+    await db.saved_phrases.insert({ situation: situation.trim().slice(0, 150) || "General", phrase: p, usage_note: note.trim().slice(0, 300) || null });
     return { ok: true as const, already: false };
   } catch (err) {
     if (isDuplicate(err)) return { ok: true as const, already: true };
@@ -323,8 +323,8 @@ export async function deletePhrase(id: string) {
   const db = await actionDb();
   if (typeof db === "string") return { ok: false as const };
   try {
-    const res = await db.saved_phrases.deleteOne({ _id: id });
-    return { ok: res.deletedCount === 1 };
+    const deleted = await db.saved_phrases.delete(eq(db.saved_phrases.t.id, id));
+    return { ok: deleted === 1 };
   } catch (err) {
     logDbError("deletePhrase", err);
     return { ok: false as const };

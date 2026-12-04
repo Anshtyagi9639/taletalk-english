@@ -1,5 +1,8 @@
 # TaleTalk — local Windows setup, database diagnostics and network options
 
+> **The app now uses PostgreSQL on Neon — the current guide is [NEON.md](NEON.md).** This file describes the old
+> MongoDB Atlas setup (kept as history and for the one-time copy with `scripts/migrate-mongo-to-postgres.mjs`).
+
 ## 1. Run it on Windows (PowerShell)
 
 ```powershell
@@ -72,7 +75,9 @@ Tested: `auth_failed`, `dns`, `network_blocked` (refused port) and `timeout` wit
 
 Without proxy settings **the app connects directly from Vercel Functions to Atlas** (`lib/db/mongo.ts`): Better Auth,
 every page that shows your data, every Server Action and some API routes open a MongoDB connection from Vercel.
-**Chosen solution (implemented in the app): a TLS-wrapped SOCKS5 proxy on a free fixed-IP VM — see section 4.**
+**Update (Nov 2026): the app now uses Neon PostgreSQL — see [NEON.md](NEON.md). This MongoDB / proxy guide is kept as history and for the one-time data copy.**
+
+**Chosen solution at the time (implemented in the app): a TLS-wrapped SOCKS5 proxy on a free fixed-IP VM — see section 4.**
 
 Vercel Functions do **not** have a fixed outbound IP on any plan by default, and Vercel's **Static IPs** feature is
 only for **Pro and Enterprise** ($100/month per project + data transfer, and the IPs are shared with other Vercel

@@ -4,7 +4,8 @@ Learn English with stories, speaking and daily practice. A personal app.
 
 - Plan and rules: [CLAUDE.md](CLAUDE.md)
 - What is done: [PROGRESS.md](PROGRESS.md)
-- Windows setup, database diagnostics, Vercel + Atlas network options: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- **Database: PostgreSQL on Neon (Free) + Vercel — setup, data copy, cutover: [docs/NEON.md](docs/NEON.md)**
+- Old MongoDB Atlas setup and network options (history; only needed for the one-time copy): [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 
 ## What you need
 - **Node.js 22 or newer** (24 LTS is best). Check with `node -v`.
@@ -29,12 +30,13 @@ npm run dev                  # open http://localhost:3000
 | `GROQ_API_KEY` | Groq key (free tier, server only) — used when OpenAI has no credit, is rate-limited or busy |
 | `GROQ_MODEL` | `openai/gpt-oss-120b` (≈ 1,000 free requests a day) |
 | `GROQ_STT_MODEL` | `whisper-large-v3-turbo` (speech-to-text for Speak and Interview) |
-| `MONGODB_URI` | Atlas → Connect → Drivers (a user with **readWrite on one database only**; server only) |
-| `MONGODB_DB_NAME` | The database name, e.g. `Taletalk` (collections + indexes are created by the app) |
+| `DATABASE_URL` | Neon → Connect → **pooled** string (`-pooler`, keep `sslmode=require&channel_binding=require`). Server only. See docs/NEON.md |
+| `DATABASE_URL_UNPOOLED` | Neon **direct** string — only for `npm run db:migrate` and the data copy from your PC (never on Vercel) |
+| `TEST_DATABASE_URL` | **Tests only** (never Vercel): a `*_test` database (Neon test branch) or the local test server |
+| `MONGODB_URI` / `MONGODB_DB_NAME` | Old database: only the source of the one-time copy (`scripts/migrate-mongo-to-postgres.mjs`) |
 | `MONGODB_PROXY_HOST` / `_PORT` / `_USERNAME` / `_PASSWORD` | **Required on Vercel**: fixed-IP SOCKS5 proxy (Atlas allows only its IP). Leave empty locally. See docs/DEPLOYMENT.md section 4 |
 | `MONGODB_PROXY_TLS_CA` (+ optional `_SERVERNAME`, `_CERT`, `_KEY`) | **Required on Vercel**: TLS to the proxy with your own CA; `_CERT`/`_KEY` = client certificate (mutual TLS) |
 | `MONGODB_PROXY_MODE` | `auto` (default), `required` or `off` |
-| `MONGODB_TEST_URI` | **Local tests only** (never Vercel): a separate test user with `readWrite` + `dbAdmin` on `taletalk_test` |
 | `BETTER_AUTH_SECRET` | Long random secret for login cookies (see `.env.example`; a different one on Vercel) |
 | `BETTER_AUTH_URL` | **Required on Vercel**: your production link, e.g. `https://taletalk-english.vercel.app` (only listed hosts may use login) |
 | `BETTER_AUTH_HOSTS` | Optional: extra exact hosts for login (custom domain, one Preview link). No wildcards |
@@ -66,21 +68,27 @@ Optional extras (see `.env.example`): `YOUTUBE_API_KEY` (title + caption/embeddi
    if needed `--rollback` (removes only what it copied). Supabase itself is only read, never changed.
 
 ### Tests
-Run against a **separate test database** (its name must end with `_test`; it is deleted afterwards) with a
-**separate test user** in `MONGODB_TEST_URI` (`readWrite` + `dbAdmin` on `taletalk_test` only; never the app user,
-never on Vercel — see docs/DEPLOYMENT.md step F). The app under test uses that user too:
+Run against a **separate test database** in `TEST_DATABASE_URL` — on your computer (`scripts/pg-local.mjs`) or a
+Neon database whose name ends with `_test`; never the app's `DATABASE_URL`, never on Vercel. It is emptied afterwards.
+The app under test uses the same database:
 ```bash
 npm run build
-MONGODB_URI="$MONGODB_TEST_URI" MONGODB_DB_NAME=taletalk_test npx next start -p 3002
-MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-e2e.mjs      # login + database (AI=1 adds Talk)
-MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-friend.mjs   # Talk to a Friend (~10 small AI calls)
-MONGODB_DB_NAME=taletalk_test BASE=http://localhost:3002 node scripts/test-watch.mjs    # Watch & Read (~5 small AI calls)
+node scripts/pg-local.mjs &                                    # a throwaway local PostgreSQL (or use a Neon "test" branch)
+export TEST_DATABASE_URL=postgresql://postgres@127.0.0.1:55432/postgres
+DATABASE_URL=$TEST_DATABASE_URL npm run db:migrate
+DATABASE_URL=$TEST_DATABASE_URL npm run build && DATABASE_URL=$TEST_DATABASE_URL npx next start -p 3002
+BASE=http://localhost:3002 node scripts/test-e2e.mjs                                  # login + database (AI=1 adds Talk)
+BASE=http://localhost:3002 node scripts/test-friend.mjs                               # Talk to a Friend (~10 small AI calls)
+BASE=http://localhost:3002 node scripts/test-watch.mjs                                # Watch & Read (~5 small AI calls)
+BASE=http://localhost:3002 node scripts/test-migration.mjs                            # MongoDB → PostgreSQL copy + old passwords/sessions
+node scripts/test-db-layer.mjs                                                         # data layer: isolation, upserts, search, TLS rules (own local db)
 node scripts/test-watch-unit.mjs                                                       # Watch & Read helpers (no server)
 node scripts/test-auth-hosts-unit.mjs                                                  # login host allowlist (no server)
 node scripts/test-db-errors.mjs [--live]                                               # database error categories + redaction
 node scripts/test-db-proxy.mjs [--live]                                                # SOCKS5 proxy settings + real connections via a local test proxy
 node scripts/test-db-proxy-tls.mjs [--live]                                            # TLS bridge: certificates, PEM checks, backpressure, mutual TLS, destination rules (needs openssl)
-node scripts/db-diagnose.mjs                                                           # check YOUR database connection (no secrets printed)
+node scripts/db-diagnose-pg.mjs                                                        # check YOUR PostgreSQL (Neon) connection (no secrets printed)
+node scripts/db-diagnose.mjs                                                           # old: check the MongoDB connection (source of the copy)
 # scripts/test-auth-hosts.mjs: real origin (CSRF) checks on a simulated Vercel server (see the file header)
 ```
 

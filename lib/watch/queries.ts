@@ -1,4 +1,5 @@
 import "server-only";
+import { desc, eq, sql } from "drizzle-orm";
 import { isUuid } from "@/lib/books/queries";
 import { out, outAll } from "@/lib/db/scoped";
 import type { QuizQuestion } from "@/lib/quiz";
@@ -27,7 +28,7 @@ export type WatchItem = {
 export async function getWatchItem(id: string): Promise<WatchItem | null> {
   if (!isUuid(id)) return null;
   const db = await requireUserDb();
-  const doc = await db.watch_items.findOne({ _id: id });
+  const doc = await db.watch_items.findOne({ where: eq(db.watch_items.t.id, id) });
   if (!doc) return null;
   const w = out<WatchItem>(doc);
   return { ...w, summary: w.summary ?? null, quiz: w.quiz ?? null };
@@ -38,12 +39,10 @@ export type WatchListItem = { id: string; video_id: string; title: string; updat
 /** My Watch & Read history, newest first (no transcript text). */
 export async function getWatchHistory(limit = 50): Promise<WatchListItem[]> {
   const db = await requireUserDb();
-  const docs = await db.watch_items
-    .aggregate([
-      { $sort: { updated_at: -1 } },
-      { $limit: limit },
-      { $project: { video_id: 1, title: 1, updated_at: 1, lines: { $size: "$cues" } } },
-    ])
-    .toArray();
-  return outAll<WatchListItem>(docs);
+  const t = db.watch_items.t;
+  const rows = await db.watch_items.select(
+    { id: t.id, video_id: t.video_id, title: t.title, updated_at: t.updated_at, lines: sql<number>`jsonb_array_length(${t.cues})` },
+    { orderBy: desc(t.updated_at), limit },
+  );
+  return outAll<WatchListItem>(rows).map((r) => ({ ...r, lines: Number(r.lines ?? 0) }));
 }
